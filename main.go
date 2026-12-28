@@ -16,6 +16,7 @@ import (
 type Config struct {
 	Token             string
 	AllowedChats      []int64
+	AllowedUsers      []int64
 	LeaveUnknownChats bool
 	APIBase           string
 	TwitterAPIBase    string
@@ -33,7 +34,7 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-func parseAllowedChats(raw string) ([]int64, error) {
+func parseIDList(raw string) ([]int64, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, nil
@@ -45,7 +46,7 @@ func parseAllowedChats(raw string) ([]int64, error) {
 	}) {
 		n, err := strconv.ParseInt(part, 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("invalid chat id %q", part)
+			return nil, fmt.Errorf("invalid id %q", part)
 		}
 		if !seen[n] {
 			seen[n] = true
@@ -60,6 +61,7 @@ func parseConfig() Config {
 	tokenDefault := envOr("BOT_TOKEN", envOr("TELEGRAM_BOT_TOKEN", ""))
 	flag.StringVar(&cfg.Token, "token", tokenDefault, "Telegram bot token (env BOT_TOKEN / TELEGRAM_BOT_TOKEN)")
 	allowedChatsRaw := flag.String("allowed-chats", envOr("ALLOWED_CHATS", ""), "comma-separated chat IDs where the bot may work (env ALLOWED_CHATS)")
+	allowedUsersRaw := flag.String("allowed-users", envOr("ALLOWED_USERS", ""), "comma-separated Telegram user IDs allowed to use the bot in private chat (env ALLOWED_USERS)")
 	flag.BoolVar(&cfg.LeaveUnknownChats, "leave-unknown-chats", true, "automatically leave chats that are not in the allowed list")
 	flag.StringVar(&cfg.APIBase, "api-base", envOr("TELEGRAM_API_BASE", "https://api.telegram.org"), "Telegram Bot API base URL")
 	flag.StringVar(&cfg.TwitterAPIBase, "fx-api-base", envOr("FXTWITTER_API_BASE", defaultTwitterAPIBase), "tweet info API base URL (fxtwitter-compatible)")
@@ -77,7 +79,7 @@ func parseConfig() Config {
 		flag.Usage()
 		os.Exit(2)
 	}
-	allowedChats, err := parseAllowedChats(*allowedChatsRaw)
+	allowedChats, err := parseIDList(*allowedChatsRaw)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: invalid -allowed-chats: %v\n", err)
 		os.Exit(2)
@@ -87,7 +89,13 @@ func parseConfig() Config {
 		flag.Usage()
 		os.Exit(2)
 	}
+	allowedUsers, err := parseIDList(*allowedUsersRaw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR: invalid -allowed-users: %v\n", err)
+		os.Exit(2)
+	}
 	cfg.AllowedChats = allowedChats
+	cfg.AllowedUsers = allowedUsers
 	if cfg.Timeout <= 0 {
 		fmt.Fprintln(os.Stderr, "ERROR: -timeout must be positive")
 		os.Exit(2)

@@ -11,6 +11,11 @@ import (
 
 const groupAnonymousBotID = 1087968824
 
+const tweetCommandHelp = "👋 发送推文链接即可下载媒体：\n<code>/x 推文链接</code>\n\n" +
+	"别名：<code>/tw</code>、<code>/twitter</code>、<code>/tweet</code>\n" +
+	"也可以回复一条包含推文链接的消息并发送 <code>/x</code>。\n\n" +
+	"支持图片、多图相册、视频和 GIF；仅支持公开推文。"
+
 var tweetCommandAliases = map[string]bool{
 	"x":       true,
 	"tw":      true,
@@ -64,17 +69,31 @@ func (b *Bot) handleCommand(msg *Message) {
 		return
 	}
 	cmd, args, ok := parseCommand(msg.Text, b.me.Username)
-	if !ok || !tweetCommandAliases[cmd] {
-		return
-	}
-	if !b.isAllowedChat(msg.Chat.ID) {
-		b.log.Info("ignored command: chat not in allowed list",
-			"command", cmd, "chat_id", msg.Chat.ID, "chat_title", msg.Chat.Title)
+	if !ok {
 		return
 	}
 	userID, username := int64(0), ""
 	if msg.From != nil {
 		userID, username = msg.From.ID, msg.From.Username
+	}
+	if msg.Chat.Type == "private" {
+		if !b.isPrivateUserAllowed(userID) {
+			b.log.Info("ignored private command: user not authorized",
+				"command", cmd, "user_id", userID, "username", username)
+			return
+		}
+		if cmd == "start" || cmd == "help" {
+			b.log.Info("private help command", "command", cmd, "user_id", userID, "username", username)
+			b.replyCommandText(msg, tweetCommandHelp)
+			return
+		}
+	} else if !b.isAllowedChat(msg.Chat.ID) {
+		b.log.Info("ignored command: chat not in allowed list",
+			"command", cmd, "chat_id", msg.Chat.ID, "chat_title", msg.Chat.Title)
+		return
+	}
+	if !tweetCommandAliases[cmd] {
+		return
 	}
 	b.log.Info("tweet command received",
 		"command", cmd,

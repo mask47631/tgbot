@@ -379,6 +379,91 @@ func TestTweetCommandNoMediaAndInvalidLinkAndNotAllowed(t *testing.T) {
 	}
 }
 
+func TestPrivateChatCommandAndAuthorization(t *testing.T) {
+	f := newFakeTelegram(t)
+	bot, _ := newTestBot(t, f, 10*time.Minute, true)
+	var twURL string
+	var hits atomic.Int32
+	twSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/status/900":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"code":200,"message":"OK","tweet":{"id":"900","url":"https://x.com/a/status/900","text":"p","author":{"screen_name":"a","name":"A"},"media":{"all":[{"type":"photo","url":"%s/media/p.jpg"}]}}}`, twURL)
+		case "/media/p.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("private-photo"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer twSrv.Close()
+	twURL = twSrv.URL
+	bot.twitter = NewTwitterClient(twURL, discardLogger())
+	bot.twitter.mediaHostAllowed = func(host string) bool { return true }
+
+	allowedUser := User{ID: 1001, FirstName: "Alice", Username: "alice"}
+	otherUser := User{ID: 2002, FirstName: "Mallory", Username: "mallory"}
+
+	// Unauthorized private user: ignored, no reply and no tweet API call.
+	bot.handleUpdate(&Update{
+		UpdateID: 1,
+		Message: &Message{
+			MessageID: 1, From: &otherUser,
+			Chat: Chat{ID: otherUser.ID, Type: "private"},
+			Text: "/tw https://x.com/a/status/900",
+		},
+	})
+	if hits.Load() != 0 {
+		t.Fatalf("tweet API hit for unauthorized private user: %d", hits.Load())
+	}
+	if len(f.callsOf("sendMessage")) != 0 || len(f.callsOf("sendPhoto")) != 0 {
+		t.Fatal("must not respond to unauthorized private user")
+	}
+
+	// Authorized private user gets help on /start.
+	bot.handleUpdate(&Update{
+		UpdateID: 2,
+		Message: &Message{
+			MessageID: 2, From: &allowedUser,
+			Chat: Chat{ID: allowedUser.ID, Type: "private"},
+			Text: "/start",
+		},
+	})
+	waitUntil(t, 2*time.Second, func() bool { return len(f.callsOf("sendMessage")) == 1 }, "/start reply")
+	help := f.callsOf("sendMessage")[0]
+	if text, _ := help.JSON["text"].(string); !strings.Contains(text, "/x") || !strings.Contains(text, "/tw") {
+		t.Fatalf("unexpected help text: %q", text)
+	}
+	if got := int64(help.JSON["chat_id"].(float64)); got != allowedUser.ID {
+		t.Fatalf("help chat_id = %d, want %d", got, allowedUser.ID)
+	}
+
+	// Authorized private user can download media; chat_id is the private user id.
+	bot.handleUpdate(&Update{
+		UpdateID: 3,
+		Message: &Message{
+			MessageID: 3, From: &allowedUser,
+			Chat: Chat{ID: allowedUser.ID, Type: "private"},
+			Text: "/tw https://x.com/a/status/900",
+		},
+	})
+	waitUntil(t, 3*time.Second, func() bool { return len(f.callsOf("sendPhoto")) == 1 }, "private sendPhoto")
+	call := f.callsOf("sendPhoto")[0]
+	if call.Form["chat_id"] != fmt.Sprintf("%d", allowedUser.ID) {
+		t.Fatalf("photo chat_id = %q, want %d", call.Form["chat_id"], allowedUser.ID)
+	}
+	if string(call.Files["photo"]) != "private-photo" {
+		t.Fatalf("photo data = %q", call.Files["photo"])
+	}
+	if !strings.Contains(call.Form["reply_parameters"], `"message_id":3`) {
+		t.Fatalf("reply_parameters = %q, want reply to command", call.Form["reply_parameters"])
+	}
+	if len(f.callsOf("leaveChat")) != 0 {
+		t.Fatal("must not call leaveChat in private chat")
+	}
+}
+
 func TestTweetCommandReplyToLinkMessage(t *testing.T) {
 	f := newFakeTelegram(t)
 	bot, _ := newTestBot(t, f, 10*time.Minute, true)

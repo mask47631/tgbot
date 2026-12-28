@@ -54,34 +54,39 @@ type Bot struct {
 	log   *slog.Logger
 	me    *User
 
-	mu       sync.Mutex
-	byToken  map[string]*Pending
-	byUser   map[pendingKey]string
-	timers   map[string]*time.Timer
-	offset   int64
-	lastWarn map[int64]time.Time
-	allowed  map[int64]struct{}
-	twitter  *TwitterClient
-	mediaSem chan struct{}
+	mu           sync.Mutex
+	byToken      map[string]*Pending
+	byUser       map[pendingKey]string
+	timers       map[string]*time.Timer
+	offset       int64
+	lastWarn     map[int64]time.Time
+	allowed      map[int64]struct{}
+	allowedUsers map[int64]struct{}
+	twitter      *TwitterClient
+	mediaSem     chan struct{}
 }
 
 func NewBot(cfg Config, api *API, store *Store, log *slog.Logger, me *User) (*Bot, error) {
 	b := &Bot{
-		cfg:      cfg,
-		api:      api,
-		store:    store,
-		log:      log,
-		me:       me,
-		byToken:  make(map[string]*Pending),
-		byUser:   make(map[pendingKey]string),
-		timers:   make(map[string]*time.Timer),
-		lastWarn: make(map[int64]time.Time),
-		allowed:  make(map[int64]struct{}),
-		twitter:  NewTwitterClient(cfg.TwitterAPIBase, log),
-		mediaSem: make(chan struct{}, mediaConcurrency),
+		cfg:          cfg,
+		api:          api,
+		store:        store,
+		log:          log,
+		me:           me,
+		byToken:      make(map[string]*Pending),
+		byUser:       make(map[pendingKey]string),
+		timers:       make(map[string]*time.Timer),
+		lastWarn:     make(map[int64]time.Time),
+		allowed:      make(map[int64]struct{}),
+		allowedUsers: make(map[int64]struct{}),
+		twitter:      NewTwitterClient(cfg.TwitterAPIBase, log),
+		mediaSem:     make(chan struct{}, mediaConcurrency),
 	}
 	for _, id := range cfg.AllowedChats {
 		b.allowed[id] = struct{}{}
+	}
+	for _, id := range cfg.AllowedUsers {
+		b.allowedUsers[id] = struct{}{}
 	}
 	st, err := store.Load()
 	if err != nil {
@@ -204,6 +209,7 @@ func (b *Bot) Run(ctx context.Context) error {
 		"bot_id", b.me.ID,
 		"bot_username", b.me.Username,
 		"allowed_chats", b.cfg.AllowedChats,
+		"allowed_users", b.cfg.AllowedUsers,
 		"leave_unknown_chats", b.cfg.LeaveUnknownChats,
 		"timeout", b.cfg.Timeout.String(),
 		"api_base", b.cfg.APIBase,
@@ -326,7 +332,7 @@ func (b *Bot) handleMyChatMember(ev *ChatMemberUpdated) {
 	} else {
 		b.log.Info("bot membership updated", attrs...)
 	}
-	if b.cfg.LeaveUnknownChats && status != "left" && status != "kicked" && !b.isAllowedChat(ev.Chat.ID) {
+	if b.cfg.LeaveUnknownChats && ev.Chat.Type != "private" && status != "left" && status != "kicked" && !b.isAllowedChat(ev.Chat.ID) {
 		b.log.Info("leaving non-allowed chat", "chat_id", ev.Chat.ID, "chat_title", ev.Chat.Title, "status", status)
 		if err := b.api.LeaveChat(context.Background(), ev.Chat.ID); err != nil {
 			b.log.Warn("leaveChat failed for non-allowed chat", "chat_id", ev.Chat.ID, "error", err.Error())
@@ -340,6 +346,11 @@ func (b *Bot) handleMyChatMember(ev *ChatMemberUpdated) {
 // The allowlist is fixed at startup, so no lock is needed.
 func (b *Bot) isAllowedChat(chatID int64) bool {
 	_, ok := b.allowed[chatID]
+	return ok
+}
+
+func (b *Bot) isPrivateUserAllowed(userID int64) bool {
+	_, ok := b.allowedUsers[userID]
 	return ok
 }
 

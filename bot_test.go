@@ -235,6 +235,7 @@ func newTestBot(t *testing.T, f *fakeTelegram, timeout time.Duration, notify boo
 	cfg := Config{
 		Token:             "123456:TESTTOKEN",
 		AllowedChats:      []int64{-100123},
+		AllowedUsers:      []int64{1001},
 		LeaveUnknownChats: true,
 		APIBase:           f.server.URL,
 		Timeout:           timeout,
@@ -846,6 +847,19 @@ func TestAutoLeavesNonAllowedChats(t *testing.T) {
 	})
 	if len(f.callsOf("leaveChat")) != 1 {
 		t.Fatalf("leaveChat should not be called when already left, calls = %d", len(f.callsOf("leaveChat")))
+	}
+
+	// Private chat membership updates must never trigger leaveChat.
+	bot.handleUpdate(&Update{
+		UpdateID: 4,
+		MyChatMember: &ChatMemberUpdated{
+			Chat:          Chat{ID: 8042449702, Type: "private"},
+			From:          User{ID: 8042449702, Username: "owner"},
+			NewChatMember: ChatMember{Status: "member", User: User{ID: 999, IsBot: true, Username: "test_bot"}},
+		},
+	})
+	if len(f.callsOf("leaveChat")) != 1 {
+		t.Fatalf("leaveChat must not be called for private chats, calls = %d", len(f.callsOf("leaveChat")))
 	}
 }
 
