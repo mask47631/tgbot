@@ -1,0 +1,25 @@
+[Unit]
+Description=Telegram join verification bot
+Documentation=https://core.telegram.org/bots/api
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tgbot
+Group=tgbot
+EnvironmentFile=/etc/tgbot/tgbot.env
+ExecStart=/opt/tgbot/tgbot -data /var/lib/tgbot/state.json -log-file /var/log/tgbot/tgbot.log -timeout 10m
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tgbot /var/log/tgbot
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

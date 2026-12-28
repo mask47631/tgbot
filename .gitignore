@@ -1,0 +1,20 @@
+# 敏感配置与部署凭据
+server.md
+*.pem
+*.env
+.env
+
+# 构建产物
+dist/
+tgbot
+*.exe
+
+# 运行状态与日志
+tgbot-state.json*
+state.json
+*.log
+*.log.*
+
+# 编辑器/系统文件
+.DS_Store
+.codebuddy/
