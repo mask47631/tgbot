@@ -312,6 +312,17 @@ func (a *API) GetMe(ctx context.Context) (*User, error) {
 	return &u, nil
 }
 
+type BotCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
+}
+
+func (a *API) SetMyCommands(ctx context.Context, commands []BotCommand) error {
+	c, cancel := opCtx(ctx)
+	defer cancel()
+	return a.call(c, true, "setMyCommands", map[string]any{"commands": commands}, nil)
+}
+
 func (a *API) GetUpdates(ctx context.Context, offset int64, timeoutSec int) ([]Update, error) {
 	params := map[string]any{
 		"offset":          offset,

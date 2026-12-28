@@ -128,6 +128,13 @@ func run(cfg Config, logger *slog.Logger) error {
 	}
 	logger.Info("bot authenticated", "bot_id", me.ID, "bot_username", me.Username, "bot_name", me.Display())
 
+	commands := defaultBotCommands()
+	if err := api.SetMyCommands(context.Background(), commands); err != nil {
+		logger.Warn("setMyCommands failed; command menu not updated", "error", err.Error())
+	} else {
+		logger.Info("bot command menu updated", "commands", len(commands))
+	}
+
 	store, err := NewStore(cfg.DataFile, logger)
 	if err != nil {
 		return fmt.Errorf("init state store: %w", err)

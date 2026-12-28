@@ -16,6 +16,17 @@ const tweetCommandHelp = "👋 发送推文链接即可下载媒体：\n<code>/x
 	"也可以回复一条包含推文链接的消息并发送 <code>/x</code>。\n\n" +
 	"支持图片、多图相册、视频和 GIF；仅支持公开推文。"
 
+func defaultBotCommands() []BotCommand {
+	return []BotCommand{
+		{Command: "x", Description: "下载推文图片/视频：/x 推文链接"},
+		{Command: "tw", Description: "同 /x：下载推文媒体"},
+		{Command: "twitter", Description: "同 /x：下载推文媒体"},
+		{Command: "tweet", Description: "同 /x：下载推文媒体"},
+		{Command: "help", Description: "查看使用说明（私聊）"},
+		{Command: "start", Description: "查看使用说明（私聊）"},
+	}
+}
+
 var tweetCommandAliases = map[string]bool{
 	"x":       true,
 	"tw":      true,

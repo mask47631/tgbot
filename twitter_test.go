@@ -30,6 +30,30 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, what strin
 	t.Fatalf("timeout waiting for %s", what)
 }
 
+func TestSetMyCommands(t *testing.T) {
+	f := newFakeTelegram(t)
+	api := NewAPI(f.server.URL, "123456:TESTTOKEN", discardLogger())
+	commands := defaultBotCommands()
+	if err := api.SetMyCommands(context.Background(), commands); err != nil {
+		t.Fatalf("SetMyCommands: %v", err)
+	}
+	calls := f.callsOf("setMyCommands")
+	if len(calls) != 1 {
+		t.Fatalf("setMyCommands calls = %d, want 1", len(calls))
+	}
+	list, ok := calls[0].JSON["commands"].([]any)
+	if !ok || len(list) != len(commands) {
+		t.Fatalf("commands payload = %#v, want %d entries", calls[0].JSON["commands"], len(commands))
+	}
+	first, _ := list[0].(map[string]any)
+	if first["command"] != "x" {
+		t.Fatalf("first command = %#v, want x", first)
+	}
+	if desc, _ := first["description"].(string); !strings.Contains(desc, "推文") {
+		t.Fatalf("unexpected description: %q", desc)
+	}
+}
+
 func TestParseCommand(t *testing.T) {
 	cases := []struct {
 		text     string
