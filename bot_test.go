@@ -23,6 +23,7 @@ type recordedCall struct {
 	Method string
 	JSON   map[string]any
 	Form   map[string]string
+	Files  map[string][]byte
 	Photo  []byte
 }
 
@@ -94,8 +95,14 @@ func (f *fakeTelegram) handle(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if part.FormName() == "photo" {
-				call.Photo = data
+			if part.FileName() != "" {
+				if call.Files == nil {
+					call.Files = map[string][]byte{}
+				}
+				call.Files[part.FormName()] = data
+				if part.FormName() == "photo" {
+					call.Photo = data
+				}
 			} else {
 				call.Form[part.FormName()] = string(data)
 			}
@@ -152,6 +159,23 @@ func (f *fakeTelegram) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeOK(w, map[string]any{"message_id": f.newMessageID()})
+	case "sendVideo", "sendAnimation":
+		writeOK(w, map[string]any{"message_id": f.newMessageID()})
+	case "sendMediaGroup":
+		count := 0
+		for name := range call.Files {
+			if strings.HasPrefix(name, "photo") {
+				count++
+			}
+		}
+		if count == 0 {
+			count = 1
+		}
+		msgs := make([]map[string]any, 0, count)
+		for i := 0; i < count; i++ {
+			msgs = append(msgs, map[string]any{"message_id": f.newMessageID()})
+		}
+		writeOK(w, msgs)
 	case "sendMessage":
 		writeOK(w, map[string]any{"message_id": f.newMessageID()})
 	case "getChat":

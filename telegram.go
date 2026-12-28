@@ -27,7 +27,7 @@ func NewAPI(baseURL, token string, log *slog.Logger) *API {
 	return &API{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
-		client:  &http.Client{Timeout: 60 * time.Second},
+		client:  &http.Client{},
 		log:     log,
 	}
 }
@@ -109,13 +109,14 @@ func allPermissions(v bool) ChatPermissions {
 }
 
 type Message struct {
-	MessageID      int    `json:"message_id"`
-	From           *User  `json:"from"`
-	Chat           Chat   `json:"chat"`
-	Date           int64  `json:"date"`
-	NewChatMembers []User `json:"new_chat_members"`
-	LeftChatMember *User  `json:"left_chat_member"`
-	Text           string `json:"text"`
+	MessageID      int      `json:"message_id"`
+	From           *User    `json:"from"`
+	Chat           Chat     `json:"chat"`
+	Date           int64    `json:"date"`
+	NewChatMembers []User   `json:"new_chat_members"`
+	LeftChatMember *User    `json:"left_chat_member"`
+	Text           string   `json:"text"`
+	ReplyToMessage *Message `json:"reply_to_message"`
 }
 
 type CallbackQuery struct {
@@ -140,6 +141,7 @@ type ChatMemberUpdated struct {
 type Update struct {
 	UpdateID      int64              `json:"update_id"`
 	Message       *Message           `json:"message"`
+	ChannelPost   *Message           `json:"channel_post"`
 	CallbackQuery *CallbackQuery     `json:"callback_query"`
 	MyChatMember  *ChatMemberUpdated `json:"my_chat_member"`
 }
@@ -196,11 +198,15 @@ func isTransient(err error) bool {
 	return true
 }
 
-func opCtx(parent context.Context) (context.Context, context.CancelFunc) {
+func opCtxTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
 	}
-	return context.WithTimeout(parent, 25*time.Second)
+	return context.WithTimeout(parent, d)
+}
+
+func opCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	return opCtxTimeout(parent, 25*time.Second)
 }
 
 func (a *API) parseResponse(method string, status int, data []byte) (json.RawMessage, error) {
@@ -310,7 +316,7 @@ func (a *API) GetUpdates(ctx context.Context, offset int64, timeoutSec int) ([]U
 	params := map[string]any{
 		"offset":          offset,
 		"timeout":         timeoutSec,
-		"allowed_updates": []string{"message", "callback_query", "my_chat_member"},
+		"allowed_updates": []string{"message", "channel_post", "callback_query", "my_chat_member"},
 	}
 	var updates []Update
 	if err := a.call(ctx, true, "getUpdates", params, &updates); err != nil {
@@ -382,6 +388,14 @@ func (a *API) DeleteMessage(ctx context.Context, chatID int64, messageID int) er
 }
 
 func (a *API) SendMessage(ctx context.Context, chatID int64, text string) (int, error) {
+	return a.sendText(ctx, chatID, text, 0)
+}
+
+func (a *API) ReplyMessage(ctx context.Context, chatID int64, text string, replyTo int) (int, error) {
+	return a.sendText(ctx, chatID, text, replyTo)
+}
+
+func (a *API) sendText(ctx context.Context, chatID int64, text string, replyTo int) (int, error) {
 	c, cancel := opCtx(ctx)
 	defer cancel()
 	params := map[string]any{
@@ -389,6 +403,9 @@ func (a *API) SendMessage(ctx context.Context, chatID int64, text string) (int, 
 		"text":                 text,
 		"parse_mode":           "HTML",
 		"link_preview_options": map[string]any{"is_disabled": true},
+	}
+	if replyTo > 0 {
+		params["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
 	}
 	var msg Message
 	if err := a.call(c, false, "sendMessage", params, &msg); err != nil {
@@ -421,92 +438,220 @@ func (a *API) AnswerCallbackQuery(ctx context.Context, callbackID, text string, 
 	return a.call(c, true, "answerCallbackQuery", params, nil)
 }
 
-func (a *API) SendPhoto(ctx context.Context, chatID int64, photo []byte, caption, replyMarkup string, replyTo int) (int, error) {
+type uploadFile struct {
+	Field       string
+	Filename    string
+	ContentType string
+	Data        []byte
+}
+
+type PhotoData struct {
+	Data        []byte
+	Filename    string
+	ContentType string
+}
+
+func replyParameters(replyTo int) string {
+	raw, _ := json.Marshal(map[string]any{"message_id": replyTo, "allow_sending_without_reply": true})
+	return string(raw)
+}
+
+// callMultipart sends a multipart/form-data Bot API request. HTTP 429
+// responses are retried; network errors are not retried to avoid duplicates.
+func (a *API) callMultipart(ctx context.Context, method string, fields map[string]string, files []uploadFile, out any) error {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
-	writeField := func(k, v string) error { return mw.WriteField(k, v) }
-	if err := writeField("chat_id", strconv.FormatInt(chatID, 10)); err != nil {
-		return 0, err
-	}
-	if err := writeField("caption", caption); err != nil {
-		return 0, err
-	}
-	if err := writeField("parse_mode", "HTML"); err != nil {
-		return 0, err
-	}
-	if replyMarkup != "" {
-		if err := writeField("reply_markup", replyMarkup); err != nil {
-			return 0, err
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			return fmt.Errorf("build %s form: %w", method, err)
 		}
 	}
-	if replyTo > 0 {
-		rp, _ := json.Marshal(map[string]any{"message_id": replyTo, "allow_sending_without_reply": true})
-		if err := writeField("reply_parameters", string(rp)); err != nil {
-			return 0, err
+	for _, f := range files {
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, f.Field, f.Filename))
+		if f.ContentType != "" {
+			h.Set("Content-Type", f.ContentType)
 		}
-	}
-	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", `form-data; name="photo"; filename="captcha.png"`)
-	h.Set("Content-Type", "image/png")
-	part, err := mw.CreatePart(h)
-	if err != nil {
-		return 0, err
-	}
-	if _, err := part.Write(photo); err != nil {
-		return 0, err
+		part, err := mw.CreatePart(h)
+		if err != nil {
+			return fmt.Errorf("build %s form: %w", method, err)
+		}
+		if _, err := part.Write(f.Data); err != nil {
+			return fmt.Errorf("build %s form: %w", method, err)
+		}
 	}
 	if err := mw.Close(); err != nil {
-		return 0, err
+		return fmt.Errorf("build %s form: %w", method, err)
 	}
-
-	ct := mw.FormDataContentType()
+	contentType := mw.FormDataContentType()
 	body := buf.Bytes()
 	var lastErr error
 	for attempt := 1; attempt <= 4; attempt++ {
-		c, cancel := opCtx(ctx)
+		c, cancel := opCtxTimeout(ctx, 2*time.Minute)
 		start := time.Now()
-		msgID, err := a.uploadOnce(c, "sendPhoto", ct, body)
+		result, err := a.uploadOnce(c, method, contentType, body)
 		cancel()
 		latency := time.Since(start)
 		if err == nil {
-			a.log.Debug("telegram api ok", "method", "sendPhoto", "attempt", attempt, "latency_ms", latency.Milliseconds(), "size_bytes", len(photo))
-			return msgID, nil
+			a.log.Debug("telegram api ok", "method", method, "attempt", attempt, "latency_ms", latency.Milliseconds(), "upload_bytes", len(body))
+			if out != nil && len(result) > 0 && string(result) != "null" {
+				if jerr := json.Unmarshal(result, out); jerr != nil {
+					return fmt.Errorf("decode %s result: %w", method, jerr)
+				}
+			}
+			return nil
 		}
 		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
 		var ae *APIError
 		if errors.As(err, &ae) && ae.Code == 429 && attempt < 4 {
-			a.log.Warn("telegram rate limited, backing off", "method", "sendPhoto", "attempt", attempt, "retry_after_s", ae.RetryAfter)
-			time.Sleep(time.Duration(ae.RetryAfter+1) * time.Second)
+			a.log.Warn("telegram rate limited, backing off", "method", method, "attempt", attempt, "retry_after_s", ae.RetryAfter)
+			sleepCtx(ctx, time.Duration(ae.RetryAfter+1)*time.Second)
 			continue
 		}
-		a.log.Debug("telegram api error", "method", "sendPhoto", "attempt", attempt, "latency_ms", latency.Milliseconds(), "error", err.Error())
+		a.log.Debug("telegram api error", "method", method, "attempt", attempt, "latency_ms", latency.Milliseconds(), "error", err.Error())
 		break
 	}
-	return 0, lastErr
+	return lastErr
 }
 
-func (a *API) uploadOnce(ctx context.Context, method, contentType string, body []byte) (int, error) {
+func (a *API) uploadOnce(ctx context.Context, method, contentType string, body []byte) (json.RawMessage, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint(method), bytes.NewReader(body))
 	if err != nil {
-		return 0, a.sanitizeError(err)
+		return nil, a.sanitizeError(err)
 	}
 	req.Header.Set("Content-Type", contentType)
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return 0, a.sanitizeError(err)
+		return nil, a.sanitizeError(err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return 0, a.sanitizeError(err)
+		return nil, a.sanitizeError(err)
 	}
-	result, err := a.parseResponse(method, resp.StatusCode, data)
+	return a.parseResponse(method, resp.StatusCode, data)
+}
+
+func (a *API) SendPhoto(ctx context.Context, chatID int64, photo []byte, caption, replyMarkup string, replyTo int) (int, error) {
+	fields := map[string]string{
+		"chat_id":    strconv.FormatInt(chatID, 10),
+		"caption":    caption,
+		"parse_mode": "HTML",
+	}
+	if replyMarkup != "" {
+		fields["reply_markup"] = replyMarkup
+	}
+	if replyTo > 0 {
+		fields["reply_parameters"] = replyParameters(replyTo)
+	}
+	var msg Message
+	err := a.callMultipart(ctx, "sendPhoto", fields, []uploadFile{
+		{Field: "photo", Filename: "captcha.png", ContentType: "image/png", Data: photo},
+	}, &msg)
 	if err != nil {
 		return 0, err
 	}
+	return msg.MessageID, nil
+}
+
+func (a *API) SendPhotoFile(ctx context.Context, chatID int64, data []byte, filename, contentType string, replyTo int) (int, error) {
+	fields := map[string]string{"chat_id": strconv.FormatInt(chatID, 10)}
+	if replyTo > 0 {
+		fields["reply_parameters"] = replyParameters(replyTo)
+	}
 	var msg Message
-	if err := json.Unmarshal(result, &msg); err != nil {
-		return 0, fmt.Errorf("decode %s result: %w", method, err)
+	err := a.callMultipart(ctx, "sendPhoto", fields, []uploadFile{
+		{Field: "photo", Filename: filename, ContentType: contentType, Data: data},
+	}, &msg)
+	if err != nil {
+		return 0, err
+	}
+	return msg.MessageID, nil
+}
+
+// SendPhotos sends one photo directly, or an album when given multiple photos.
+func (a *API) SendPhotos(ctx context.Context, chatID int64, photos []PhotoData, replyTo int) ([]int, error) {
+	if len(photos) == 0 {
+		return nil, errors.New("no photos to send")
+	}
+	if len(photos) == 1 {
+		p := photos[0]
+		id, err := a.SendPhotoFile(ctx, chatID, p.Data, p.Filename, p.ContentType, replyTo)
+		if err != nil {
+			return nil, err
+		}
+		return []int{id}, nil
+	}
+	type mediaItem struct {
+		Type  string `json:"type"`
+		Media string `json:"media"`
+	}
+	var msgIDs []int
+	for start := 0; start < len(photos); start += 10 {
+		end := start + 10
+		if end > len(photos) {
+			end = len(photos)
+		}
+		chunk := photos[start:end]
+		fields := map[string]string{"chat_id": strconv.FormatInt(chatID, 10)}
+		if replyTo > 0 && start == 0 {
+			fields["reply_parameters"] = replyParameters(replyTo)
+		}
+		items := make([]mediaItem, len(chunk))
+		files := make([]uploadFile, len(chunk))
+		for i, p := range chunk {
+			attach := fmt.Sprintf("photo%d", start+i)
+			items[i] = mediaItem{Type: "photo", Media: "attach://" + attach}
+			files[i] = uploadFile{Field: attach, Filename: p.Filename, ContentType: p.ContentType, Data: p.Data}
+		}
+		raw, err := json.Marshal(items)
+		if err != nil {
+			return msgIDs, err
+		}
+		fields["media"] = string(raw)
+		var msgs []Message
+		if err := a.callMultipart(ctx, "sendMediaGroup", fields, files, &msgs); err != nil {
+			return msgIDs, err
+		}
+		for _, m := range msgs {
+			msgIDs = append(msgIDs, m.MessageID)
+		}
+	}
+	return msgIDs, nil
+}
+
+func (a *API) SendVideo(ctx context.Context, chatID int64, data []byte, filename, contentType string, replyTo int) (int, error) {
+	fields := map[string]string{
+		"chat_id":            strconv.FormatInt(chatID, 10),
+		"supports_streaming": "true",
+	}
+	if replyTo > 0 {
+		fields["reply_parameters"] = replyParameters(replyTo)
+	}
+	var msg Message
+	err := a.callMultipart(ctx, "sendVideo", fields, []uploadFile{
+		{Field: "video", Filename: filename, ContentType: contentType, Data: data},
+	}, &msg)
+	if err != nil {
+		return 0, err
+	}
+	return msg.MessageID, nil
+}
+
+func (a *API) SendAnimation(ctx context.Context, chatID int64, data []byte, filename, contentType string, replyTo int) (int, error) {
+	fields := map[string]string{"chat_id": strconv.FormatInt(chatID, 10)}
+	if replyTo > 0 {
+		fields["reply_parameters"] = replyParameters(replyTo)
+	}
+	var msg Message
+	err := a.callMultipart(ctx, "sendAnimation", fields, []uploadFile{
+		{Field: "animation", Filename: filename, ContentType: contentType, Data: data},
+	}, &msg)
+	if err != nil {
+		return 0, err
 	}
 	return msg.MessageID, nil
 }

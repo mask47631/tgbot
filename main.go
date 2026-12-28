@@ -18,6 +18,7 @@ type Config struct {
 	AllowedChats      []int64
 	LeaveUnknownChats bool
 	APIBase           string
+	TwitterAPIBase    string
 	Timeout           time.Duration
 	DataFile          string
 	LogFile           string
@@ -61,6 +62,7 @@ func parseConfig() Config {
 	allowedChatsRaw := flag.String("allowed-chats", envOr("ALLOWED_CHATS", ""), "comma-separated chat IDs where the bot may work (env ALLOWED_CHATS)")
 	flag.BoolVar(&cfg.LeaveUnknownChats, "leave-unknown-chats", true, "automatically leave chats that are not in the allowed list")
 	flag.StringVar(&cfg.APIBase, "api-base", envOr("TELEGRAM_API_BASE", "https://api.telegram.org"), "Telegram Bot API base URL")
+	flag.StringVar(&cfg.TwitterAPIBase, "fx-api-base", envOr("FXTWITTER_API_BASE", defaultTwitterAPIBase), "tweet info API base URL (fxtwitter-compatible)")
 	flag.DurationVar(&cfg.Timeout, "timeout", 10*time.Minute, "how long a new member has to complete verification")
 	flag.StringVar(&cfg.DataFile, "data", "tgbot-state.json", "path to the persistent state file")
 	flag.StringVar(&cfg.LogFile, "log-file", envOr("LOG_FILE", ""), "log file path (logs always go to stdout too; empty = stdout only)")

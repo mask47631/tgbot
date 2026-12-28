@@ -20,6 +20,12 @@ const (
 	// in the chat before being deleted automatically.
 	timeoutNoticeTTL = 2 * time.Minute
 	adminWarnEvery   = 5 * time.Minute
+
+	mediaConcurrency    = 3
+	maxTweetMedia       = 10
+	photoMaxBytes       = 10 << 20
+	videoMaxBytes       = 45 << 20
+	tweetCommandTimeout = 4 * time.Minute
 )
 
 type pendingKey struct {
@@ -55,6 +61,8 @@ type Bot struct {
 	offset   int64
 	lastWarn map[int64]time.Time
 	allowed  map[int64]struct{}
+	twitter  *TwitterClient
+	mediaSem chan struct{}
 }
 
 func NewBot(cfg Config, api *API, store *Store, log *slog.Logger, me *User) (*Bot, error) {
@@ -69,6 +77,8 @@ func NewBot(cfg Config, api *API, store *Store, log *slog.Logger, me *User) (*Bo
 		timers:   make(map[string]*time.Timer),
 		lastWarn: make(map[int64]time.Time),
 		allowed:  make(map[int64]struct{}),
+		twitter:  NewTwitterClient(cfg.TwitterAPIBase, log),
+		mediaSem: make(chan struct{}, mediaConcurrency),
 	}
 	for _, id := range cfg.AllowedChats {
 		b.allowed[id] = struct{}{}
@@ -259,6 +269,8 @@ func updateType(u *Update) string {
 	switch {
 	case u.Message != nil:
 		return "message"
+	case u.ChannelPost != nil:
+		return "channel_post"
 	case u.CallbackQuery != nil:
 		return "callback_query"
 	case u.MyChatMember != nil:
@@ -270,14 +282,31 @@ func updateType(u *Update) string {
 
 func (b *Bot) handleUpdate(u *Update) {
 	switch {
-	case u.Message != nil && len(u.Message.NewChatMembers) > 0:
-		b.handleNewMembers(u.Message)
+	case u.Message != nil:
+		b.handleMessage(u.Message)
+	case u.ChannelPost != nil:
+		b.handleChannelMessage(u.ChannelPost)
 	case u.CallbackQuery != nil:
 		b.handleCallback(u.CallbackQuery)
 	case u.MyChatMember != nil:
 		b.handleMyChatMember(u.MyChatMember)
 	default:
 		b.log.Debug("ignored update", "update_id", u.UpdateID, "type", updateType(u))
+	}
+}
+
+func (b *Bot) handleMessage(msg *Message) {
+	if len(msg.NewChatMembers) > 0 {
+		b.handleNewMembers(msg)
+	}
+	if msg.Text != "" {
+		b.handleCommand(msg)
+	}
+}
+
+func (b *Bot) handleChannelMessage(msg *Message) {
+	if msg.Text != "" {
+		b.handleCommand(msg)
 	}
 }
 
