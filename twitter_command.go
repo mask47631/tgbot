@@ -84,6 +84,7 @@ func (b *Bot) handleCommand(msg *Message) {
 		}
 		if cmd == "start" || cmd == "help" {
 			b.log.Info("private help command", "command", cmd, "user_id", userID, "username", username)
+			b.cleanupCommandMessage(msg, cmd)
 			b.replyCommandText(msg, tweetCommandHelp)
 			return
 		}
@@ -104,6 +105,9 @@ func (b *Bot) handleCommand(msg *Message) {
 		"username", username,
 		"args", args,
 	)
+	// Remove the command message first (on both success and failure) so the
+	// chat stays clean; the result or media is sent as a fresh message.
+	b.cleanupCommandMessage(msg, cmd)
 	if !b.hasMediaSlot() {
 		b.replyCommandText(msg, "⏳ 当前下载任务较多，请稍后再试。")
 		return
@@ -121,19 +125,26 @@ func (b *Bot) handleCommand(msg *Message) {
 	}()
 }
 
+func (b *Bot) cleanupCommandMessage(msg *Message, command string) {
+	if msg.MessageID <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := b.api.DeleteMessage(ctx, msg.Chat.ID, msg.MessageID); err != nil {
+		b.log.Warn("delete command message failed; ensure bot has delete-messages permission",
+			"command", command, "chat_id", msg.Chat.ID, "message_id", msg.MessageID, "error", err.Error())
+		return
+	}
+	b.log.Debug("command message deleted", "command", command, "chat_id", msg.Chat.ID, "message_id", msg.MessageID)
+}
+
 func (b *Bot) replyCommandText(msg *Message, text string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	replyTo := msg.MessageID
-	if msg.Chat.Type == "channel" {
-		replyTo = 0
-	}
-	if _, err := b.api.ReplyMessage(ctx, msg.Chat.ID, text, replyTo); err != nil {
-		b.log.Warn("reply command message failed, retrying without reply",
-			"chat_id", msg.Chat.ID, "message_id", msg.MessageID, "error", err.Error())
-		if _, err2 := b.api.SendMessage(ctx, msg.Chat.ID, text); err2 != nil {
-			b.log.Warn("send command error message failed", "chat_id", msg.Chat.ID, "error", err2.Error())
-		}
+	if _, err := b.api.SendMessage(ctx, msg.Chat.ID, text); err != nil {
+		b.log.Warn("send command result message failed",
+			"chat_id", msg.Chat.ID, "command_msg_id", msg.MessageID, "error", err.Error())
 	}
 }
 
@@ -158,10 +169,6 @@ func (b *Bot) processTweetCommand(msg *Message, source string) {
 	ctx, cancel := context.WithTimeout(context.Background(), tweetCommandTimeout)
 	defer cancel()
 	chatID := msg.Chat.ID
-	replyTo := msg.MessageID
-	if msg.Chat.Type == "channel" {
-		replyTo = 0
-	}
 	log := b.log.With("chat_id", chatID, "chat_title", msg.Chat.Title, "command_msg_id", msg.MessageID)
 
 	tweetID, link, err := b.twitter.ExtractTweetID(ctx, source)
@@ -208,7 +215,7 @@ func (b *Bot) processTweetCommand(msg *Message, source string) {
 			photos = append(photos, PhotoData{Data: data, Filename: filename, ContentType: mime})
 			continue
 		}
-		if err := b.sendTweetVideo(ctx, log, msg, replyTo, tweetID, item); err != nil {
+		if err := b.sendTweetVideo(ctx, log, msg, tweetID, item); err != nil {
 			failures++
 			if errors.Is(err, ErrMediaTooLarge) {
 				tooLarge++
@@ -218,7 +225,7 @@ func (b *Bot) processTweetCommand(msg *Message, source string) {
 	}
 
 	if len(photos) > 0 {
-		if err := b.sendTweetPhotos(ctx, log, chatID, replyTo, tweetID, photos); err != nil {
+		if err := b.sendTweetPhotos(ctx, log, chatID, tweetID, photos); err != nil {
 			failures += len(photos)
 			log.Error("tweet command: send photos failed", "tweet_id", tweetID, "count", len(photos), "error", err.Error())
 		}
@@ -237,17 +244,17 @@ func (b *Bot) processTweetCommand(msg *Message, source string) {
 	log.Info("tweet command finished", "tweet_id", tweetID, "media_count", len(media), "elapsed_ms", time.Since(start).Milliseconds())
 }
 
-func (b *Bot) sendTweetPhotos(ctx context.Context, log *slog.Logger, chatID int64, replyTo int, tweetID string, photos []PhotoData) error {
+func (b *Bot) sendTweetPhotos(ctx context.Context, log *slog.Logger, chatID int64, tweetID string, photos []PhotoData) error {
 	if len(photos) == 1 {
 		p := photos[0]
-		msgID, err := b.api.SendPhotoFile(ctx, chatID, p.Data, p.Filename, p.ContentType, replyTo)
+		msgID, err := b.api.SendPhotoFile(ctx, chatID, p.Data, p.Filename, p.ContentType, 0)
 		if err != nil {
 			return err
 		}
 		log.Info("tweet command: photo sent", "tweet_id", tweetID, "message_id", msgID, "size_bytes", len(p.Data))
 		return nil
 	}
-	msgIDs, err := b.api.SendPhotos(ctx, chatID, photos, replyTo)
+	msgIDs, err := b.api.SendPhotos(ctx, chatID, photos, 0)
 	if err != nil {
 		return err
 	}
@@ -255,7 +262,7 @@ func (b *Bot) sendTweetPhotos(ctx context.Context, log *slog.Logger, chatID int6
 	return nil
 }
 
-func (b *Bot) sendTweetVideo(ctx context.Context, log *slog.Logger, msg *Message, replyTo int, tweetID string, item MediaItem) error {
+func (b *Bot) sendTweetVideo(ctx context.Context, log *slog.Logger, msg *Message, tweetID string, item MediaItem) error {
 	var lastErr error
 	tooLargeHit := false
 	for _, cand := range item.VideoCandidates {
@@ -281,14 +288,14 @@ func (b *Bot) sendTweetVideo(ctx context.Context, log *slog.Logger, msg *Message
 		var sentID int
 		var sendErr error
 		if item.Kind == "gif" {
-			sentID, sendErr = b.api.SendAnimation(ctx, msg.Chat.ID, data, filename, ct, replyTo)
+			sentID, sendErr = b.api.SendAnimation(ctx, msg.Chat.ID, data, filename, ct, 0)
 			if sendErr != nil {
 				log.Warn("tweet command: sendAnimation failed, falling back to sendVideo",
 					"tweet_id", tweetID, "error", sendErr.Error())
-				sentID, sendErr = b.api.SendVideo(ctx, msg.Chat.ID, data, filename, ct, replyTo)
+				sentID, sendErr = b.api.SendVideo(ctx, msg.Chat.ID, data, filename, ct, 0)
 			}
 		} else {
-			sentID, sendErr = b.api.SendVideo(ctx, msg.Chat.ID, data, filename, ct, replyTo)
+			sentID, sendErr = b.api.SendVideo(ctx, msg.Chat.ID, data, filename, ct, 0)
 		}
 		if sendErr != nil {
 			lastErr = sendErr

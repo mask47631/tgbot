@@ -240,8 +240,25 @@ func TestTweetCommandPhotoAlbum(t *testing.T) {
 	if call.Form["chat_id"] != "-100123" {
 		t.Fatalf("chat_id = %q, want -100123", call.Form["chat_id"])
 	}
-	if !strings.Contains(call.Form["reply_parameters"], `"message_id":50`) {
-		t.Fatalf("reply_parameters = %q, want reply to command message", call.Form["reply_parameters"])
+	if call.Form["reply_parameters"] != "" {
+		t.Fatalf("reply_parameters = %q, want none after command deletion", call.Form["reply_parameters"])
+	}
+	dels := f.callsOf("deleteMessage")
+	if len(dels) != 1 || int64(dels[0].JSON["message_id"].(float64)) != 50 || int64(dels[0].JSON["chat_id"].(float64)) != -100123 {
+		t.Fatalf("command message was not deleted: %#v", dels)
+	}
+	order := f.methodOrder()
+	delPos, sendPos := -1, -1
+	for i, m := range order {
+		if m == "deleteMessage" && delPos < 0 {
+			delPos = i
+		}
+		if m == "sendMediaGroup" {
+			sendPos = i
+		}
+	}
+	if delPos < 0 || sendPos < 0 || delPos > sendPos {
+		t.Fatalf("expected command deletion before media send, order = %v", order)
 	}
 	if !strings.Contains(call.Form["media"], "attach://photo0") || !strings.Contains(call.Form["media"], "attach://photo1") {
 		t.Fatalf("media field = %q", call.Form["media"])
@@ -300,6 +317,10 @@ func TestTweetCommandVideoInChannel(t *testing.T) {
 	}
 	if string(call.Files["video"]) != "highvideo" {
 		t.Fatalf("sent video = %q, want highest bitrate variant highvideo", call.Files["video"])
+	}
+	dels := f.callsOf("deleteMessage")
+	if len(dels) != 1 || int64(dels[0].JSON["message_id"].(float64)) != 70 {
+		t.Fatalf("command message 70 was not deleted: %#v", dels)
 	}
 	if len(f.callsOf("sendAnimation")) != 0 {
 		t.Fatal("video tweet should not be sent as animation")
@@ -377,6 +398,17 @@ func TestTweetCommandNoMediaAndInvalidLinkAndNotAllowed(t *testing.T) {
 	if twHits.Load() != 1 {
 		t.Fatalf("tweet API hits = %d, want 1", twHits.Load())
 	}
+	dels := f.callsOf("deleteMessage")
+	if len(dels) != 2 {
+		t.Fatalf("deleteMessage calls = %d, want 2 (invalid link + no media)", len(dels))
+	}
+	deleted := map[int64]bool{}
+	for _, d := range dels {
+		deleted[int64(d.JSON["message_id"].(float64))] = true
+	}
+	if !deleted[11] || !deleted[12] || deleted[10] {
+		t.Fatalf("unexpected deleted messages: %v", deleted)
+	}
 }
 
 func TestPrivateChatCommandAndAuthorization(t *testing.T) {
@@ -438,6 +470,13 @@ func TestPrivateChatCommandAndAuthorization(t *testing.T) {
 	if got := int64(help.JSON["chat_id"].(float64)); got != allowedUser.ID {
 		t.Fatalf("help chat_id = %d, want %d", got, allowedUser.ID)
 	}
+	if _, has := help.JSON["reply_parameters"]; has {
+		t.Fatalf("help reply should not reference deleted command message: %#v", help.JSON)
+	}
+	dels := f.callsOf("deleteMessage")
+	if len(dels) != 1 || int64(dels[0].JSON["message_id"].(float64)) != 2 {
+		t.Fatalf("help command message 2 not deleted: %#v", dels)
+	}
 
 	// Authorized private user can download media; chat_id is the private user id.
 	bot.handleUpdate(&Update{
@@ -456,8 +495,12 @@ func TestPrivateChatCommandAndAuthorization(t *testing.T) {
 	if string(call.Files["photo"]) != "private-photo" {
 		t.Fatalf("photo data = %q", call.Files["photo"])
 	}
-	if !strings.Contains(call.Form["reply_parameters"], `"message_id":3`) {
-		t.Fatalf("reply_parameters = %q, want reply to command", call.Form["reply_parameters"])
+	if call.Form["reply_parameters"] != "" {
+		t.Fatalf("reply_parameters = %q, want none after command deletion", call.Form["reply_parameters"])
+	}
+	dels = f.callsOf("deleteMessage")
+	if len(dels) != 2 || int64(dels[1].JSON["message_id"].(float64)) != 3 {
+		t.Fatalf("command message 3 not deleted: %#v", dels)
 	}
 	if len(f.callsOf("leaveChat")) != 0 {
 		t.Fatal("must not call leaveChat in private chat")
@@ -507,7 +550,11 @@ func TestTweetCommandReplyToLinkMessage(t *testing.T) {
 	if string(call.Files["photo"]) != "single-photo" {
 		t.Fatalf("photo data = %q", call.Files["photo"])
 	}
-	if !strings.Contains(call.Form["reply_parameters"], `"message_id":20`) {
-		t.Fatalf("reply_parameters = %q, want reply to /x message", call.Form["reply_parameters"])
+	if call.Form["reply_parameters"] != "" {
+		t.Fatalf("reply_parameters = %q, want none after command deletion", call.Form["reply_parameters"])
+	}
+	dels := f.callsOf("deleteMessage")
+	if len(dels) != 1 || int64(dels[0].JSON["message_id"].(float64)) != 20 {
+		t.Fatalf("command message 20 not deleted: %#v", dels)
 	}
 }
