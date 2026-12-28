@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	callbackPrefix   = "v:"
-	timeoutNoticeTTL = 60 * time.Second
+	callbackPrefix = "v:"
+	// timeoutNoticeTTL is how long the "removed from group" notice stays
+	// in the chat before being deleted automatically.
+	timeoutNoticeTTL = 2 * time.Minute
 	adminWarnEvery   = 5 * time.Minute
 )
 
