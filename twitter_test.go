@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -29,6 +30,12 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, what strin
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timeout waiting for %s", what)
+}
+
+func rssXML(title, link, descHTML string) string {
+	return `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>RSSHub</title>` +
+		`<item><title>` + html.EscapeString(title) + `</title><link>` + html.EscapeString(link) + `</link><description>` + html.EscapeString(descHTML) + `</description></item>` +
+		`</channel></rss>`
 }
 
 func TestSetMyCommands(t *testing.T) {
@@ -97,27 +104,29 @@ func TestParseCommand(t *testing.T) {
 	}
 }
 
-func TestExtractTweetID(t *testing.T) {
+func TestExtractTweet(t *testing.T) {
 	tc := NewTwitterClient("http://example.invalid", discardLogger())
 	cases := []struct {
-		text string
-		want string
+		text         string
+		wantID       string
+		wantUsername string
 	}{
-		{"/x https://x.com/alice/status/1234567890?s=20", "1234567890"},
-		{"/tw https://twitter.com/alice/status/1234567890/video/1", "1234567890"},
-		{"/twitter https://mobile.twitter.com/i/web/status/42", "42"},
-		{"看看 https://x.com/alice/status/77。", "77"},
-		{"https://fxtwitter.com/alice/status/88", "88"},
-		{"https://www.fixupx.com/alice/status/99/photo/1", "99"},
+		{"/x https://x.com/alice/status/1234567890?s=20", "1234567890", "alice"},
+		{"/tw https://twitter.com/alice/status/1234567890/video/1", "1234567890", "alice"},
+		{"/twitter https://mobile.twitter.com/i/web/status/42", "42", ""},
+		{"看看 https://x.com/alice/status/77。", "77", "alice"},
+		{"https://fxtwitter.com/alice/status/88", "88", "alice"},
+		{"https://www.fixupx.com/alice/status/99/photo/1", "99", "alice"},
 	}
 	for _, c := range cases {
-		id, link, err := tc.ExtractTweetID(context.Background(), c.text)
+		ref, err := tc.ExtractTweet(context.Background(), c.text)
 		if err != nil {
-			t.Errorf("ExtractTweetID(%q) error: %v", c.text, err)
+			t.Errorf("ExtractTweet(%q) error: %v", c.text, err)
 			continue
 		}
-		if id != c.want {
-			t.Errorf("ExtractTweetID(%q) id = %q, want %q (link %q)", c.text, id, c.want, link)
+		if ref.ID != c.wantID || ref.Username != c.wantUsername {
+			t.Errorf("ExtractTweet(%q) = id %q user %q, want id %q user %q (link %q)",
+				c.text, ref.ID, ref.Username, c.wantID, c.wantUsername, ref.Link)
 		}
 	}
 	for _, text := range []string{
@@ -127,82 +136,91 @@ func TestExtractTweetID(t *testing.T) {
 		"https://youtube.com/watch?v=1",
 		"https://x.com/alice",
 		"https://example.com/alice/status/123",
+		"https://x.com/alice/status/abc",
 	} {
-		if id, _, err := tc.ExtractTweetID(context.Background(), text); err == nil {
-			t.Errorf("ExtractTweetID(%q) = %q, want error", text, id)
+		if ref, err := tc.ExtractTweet(context.Background(), text); err == nil {
+			t.Errorf("ExtractTweet(%q) = %+v, want error", text, ref)
 		}
 	}
 }
 
-func TestFetchTweetMedia(t *testing.T) {
+func TestFetchTweetFromRSSHub(t *testing.T) {
+	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/status/123":
-			_, _ = io.WriteString(w, `{
-				"code": 200, "message": "OK",
-				"tweet": {
-					"id": "123", "url": "https://x.com/a/status/123", "text": "hello",
-					"author": {"screen_name": "alice", "name": "Alice"},
-					"media": {"all": [
-						{"type": "photo", "url": "https://pbs.twimg.com/media/p1.jpg?name=orig"},
-						{"type": "video", "url": "https://video.twimg.com/v.mp4",
-						 "formats": [
-							{"url": "https://video.twimg.com/low.mp4", "bitrate": 100, "container": "mp4"},
-							{"url": "https://video.twimg.com/high.mp4", "bitrate": 2000, "container": "mp4"}
-						 ],
-						 "variants": [
-							{"url": "https://video.twimg.com/playlist.m3u8", "content_type": "application/x-mpegURL"},
-							{"url": "https://video.twimg.com/high.mp4", "bitrate": 2000, "content_type": "video/mp4"}
-						 ]},
-						{"type": "gif",
-						 "variants": [
-							{"url": "https://video.twimg.com/g.gif", "container": "mp4"},
-							{"url": "https://video.twimg.com/g.mp4", "content_type": "video/mp4", "bitrate": 500}
-						 ]}
-					]}
-				}
-			}`)
-		case "/status/404":
-			_, _ = io.WriteString(w, `{"code": 404, "message": "NOT_FOUND"}`)
+		case "/twitter/tweet/alice/status/123":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			reply := strings.Replace(
+				rssXML("reply", "https://x.com/bob/status/999", `<img src="https://pbs.twimg.com/media/reply.jpg">`),
+				"<channel><title>RSSHub</title>", "<channel><title>RSSHub</title><item><title>other</title><link>https://x.com/bob/status/999</link><description>reply</description></item>", 1)
+			desc := `hello<br>` +
+				`<img src="` + srvURL + `/profile_images/avatar.jpg">` +
+				`<img width="100" src="https://pbs.twimg.com/media/p1?format=jpg&amp;name=orig">` +
+				`<video src="https://video.twimg.com/v.mp4" controls="controls"></video>` +
+				`<video src="https://video.twimg.com/g.mp4" autoplay="" loop="" muted=""></video>`
+			focal := rssXML("hello", "https://x.com/alice/status/123", desc)
+			// Insert the focal item after the unrelated items in the channel.
+			focal = strings.Replace(focal, "</channel>", strings.TrimSuffix(strings.TrimPrefix(reply, `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0">`), "</rss>")+`</channel>`, 1)
+			_, _ = io.WriteString(w, focal)
+		case "/twitter/tweet/alice/status/404":
+			http.Error(w, "not found", http.StatusNotFound)
+		case "/twitter/tweet/alice/status/555":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = io.WriteString(w, `<rss version="2.0"><channel><title>RSSHub</title><item><title>x</title><link>https://x.com/other/status/1</link><description>no</description></item></channel></rss>`)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
+	srvURL = srv.URL
 
 	tc := NewTwitterClient(srv.URL, discardLogger())
-	info, media, err := tc.FetchTweet(context.Background(), "123")
+	info, media, err := tc.FetchTweet(context.Background(), "alice", "123")
 	if err != nil {
 		t.Fatalf("FetchTweet: %v", err)
 	}
-	if info.ID != "123" || info.Author != "alice" {
+	if info.ID != "123" || info.Author != "alice" || info.URL != "https://x.com/alice/status/123" {
 		t.Fatalf("unexpected info: %+v", info)
 	}
 	if len(media) != 3 {
 		t.Fatalf("media count = %d, want 3: %+v", len(media), media)
 	}
-	if media[0].Kind != "photo" || media[0].PhotoURL != "https://pbs.twimg.com/media/p1.jpg?name=orig" {
+	if media[0].Kind != "photo" || media[0].PhotoURL != "https://pbs.twimg.com/media/p1?format=jpg&name=orig" {
 		t.Fatalf("unexpected photo media: %+v", media[0])
 	}
-	if media[1].Kind != "video" || len(media[1].VideoCandidates) != 3 {
+	if media[1].Kind != "video" || len(media[1].VideoCandidates) != 1 || media[1].VideoCandidates[0].URL != "https://video.twimg.com/v.mp4" {
 		t.Fatalf("unexpected video media: %+v", media[1])
-	}
-	if media[1].VideoCandidates[0].URL != "https://video.twimg.com/high.mp4" || media[1].VideoCandidates[0].Bitrate != 2000 {
-		t.Fatalf("video candidates not sorted/filtered: %+v", media[1].VideoCandidates)
-	}
-	if media[1].VideoCandidates[1].URL != "https://video.twimg.com/low.mp4" {
-		t.Fatalf("unexpected second video candidate: %+v", media[1].VideoCandidates)
-	}
-	if media[1].VideoCandidates[2].URL != "https://video.twimg.com/v.mp4" {
-		t.Fatalf("unexpected fallback video candidate: %+v", media[1].VideoCandidates)
 	}
 	if media[2].Kind != "gif" || len(media[2].VideoCandidates) != 1 || media[2].VideoCandidates[0].URL != "https://video.twimg.com/g.mp4" {
 		t.Fatalf("unexpected gif media: %+v", media[2])
 	}
 
-	if _, _, err := tc.FetchTweet(context.Background(), "404"); err == nil {
+	if _, _, err := tc.FetchTweet(context.Background(), "alice", "404"); err == nil {
 		t.Fatal("FetchTweet(404) expected error")
+	}
+	if _, _, err := tc.FetchTweet(context.Background(), "alice", "555"); err == nil {
+		t.Fatal("FetchTweet with no matching status item expected error")
+	}
+}
+
+func TestExtractMediaFromDescription(t *testing.T) {
+	desc := `<img src="https://pbs.twimg.com/profile_images/1/a.jpg">` +
+		`<img src="https://pbs.twimg.com/media/a.jpg?format=jpg&amp;name=orig">` +
+		`<video src='https://video.twimg.com/v.mp4' controls></video>` +
+		`<img src="https://pbs.twimg.com/media/b.png?name=orig">` +
+		`<img src="https://pbs.twimg.com/media/a.jpg?format=jpg&name=orig">`
+	media := extractMediaFromDescription(desc)
+	if len(media) != 3 {
+		t.Fatalf("media count = %d, want 3: %+v", len(media), media)
+	}
+	if media[0].Kind != "photo" || media[0].PhotoURL != "https://pbs.twimg.com/media/a.jpg?format=jpg&name=orig" {
+		t.Fatalf("media[0] = %+v", media[0])
+	}
+	if media[1].Kind != "video" || media[1].VideoCandidates[0].URL != "https://video.twimg.com/v.mp4" {
+		t.Fatalf("media[1] = %+v", media[1])
+	}
+	if media[2].Kind != "photo" || media[2].PhotoURL != "https://pbs.twimg.com/media/b.png?name=orig" {
+		t.Fatalf("media[2] = %+v", media[2])
 	}
 }
 
@@ -267,9 +285,10 @@ func TestTweetCommandPhotoAlbum(t *testing.T) {
 	var twURL string
 	twSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/status/123":
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"code":200,"message":"OK","tweet":{"id":"123","url":"https://x.com/alice/status/123","text":"hi","author":{"screen_name":"alice","name":"Alice"},"media":{"all":[{"type":"photo","url":"%s/media/p1.jpg"},{"type":"photo","url":"%s/media/p2.jpg"}]}}}`, twURL, twURL)
+		case "/twitter/tweet/alice/status/123":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			desc := fmt.Sprintf(`hi<br><img src="%s/media/p1.jpg"><img src="%s/media/p2.jpg">`, twURL, twURL)
+			_, _ = io.WriteString(w, rssXML("hi", "https://x.com/alice/status/123", desc))
 		case "/media/p1.jpg":
 			w.Header().Set("Content-Type", "image/jpeg")
 			_, _ = w.Write([]byte("photo-one"))
@@ -341,12 +360,10 @@ func TestTweetCommandVideoInChannel(t *testing.T) {
 	var twURL string
 	twSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/status/777":
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"code":200,"message":"OK","tweet":{"id":"777","url":"https://x.com/alice/status/777","text":"vid","author":{"screen_name":"alice","name":"Alice"},"media":{"all":[{"type":"video","url":"%s/media/low.mp4","variants":[{"url":"%s/media/playlist.m3u8","content_type":"application/x-mpegURL"},{"url":"%s/media/low.mp4","content_type":"video/mp4","bitrate":100},{"url":"%s/media/high.mp4","content_type":"video/mp4","bitrate":500}]}]}}}`, twURL, twURL, twURL, twURL)
-		case "/media/low.mp4":
-			w.Header().Set("Content-Type", "video/mp4")
-			_, _ = w.Write([]byte("lowvideo"))
+		case "/twitter/tweet/alice/status/777":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			desc := fmt.Sprintf(`vid<br><video src="%s/media/high.mp4" controls="controls"></video>`, twURL)
+			_, _ = io.WriteString(w, rssXML("vid", "https://x.com/alice/status/777", desc))
 		case "/media/high.mp4":
 			w.Header().Set("Content-Type", "video/mp4")
 			_, _ = w.Write([]byte("highvideo"))
@@ -377,7 +394,7 @@ func TestTweetCommandVideoInChannel(t *testing.T) {
 		t.Fatalf("channel send should not set reply_parameters: %q", call.Form["reply_parameters"])
 	}
 	if string(call.Files["video"]) != "highvideo" {
-		t.Fatalf("sent video = %q, want highest bitrate variant highvideo", call.Files["video"])
+		t.Fatalf("sent video = %q", call.Files["video"])
 	}
 	dels := f.callsOf("deleteMessage")
 	if len(dels) != 1 || int64(dels[0].JSON["message_id"].(float64)) != 70 {
@@ -397,10 +414,10 @@ func TestTweetCommandNoMediaAndInvalidLinkAndNotAllowed(t *testing.T) {
 	var twHits atomic.Int32
 	twSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		twHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/status/555":
-			_, _ = io.WriteString(w, `{"code":200,"message":"OK","tweet":{"id":"555","url":"https://x.com/a/status/555","text":"no media","author":{"screen_name":"a","name":"A"}}}`)
+		case "/twitter/tweet/a/status/555":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = io.WriteString(w, rssXML("no media", "https://x.com/a/status/555", "just text no media"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -411,7 +428,7 @@ func TestTweetCommandNoMediaAndInvalidLinkAndNotAllowed(t *testing.T) {
 
 	alice := User{ID: 1001, FirstName: "Alice", Username: "alice"}
 
-	// Non-allowed chat: completely ignored, no tweet API call.
+	// Non-allowed chat: completely ignored, no RSSHub call.
 	bot.handleUpdate(&Update{
 		UpdateID: 1,
 		Message: &Message{
@@ -421,7 +438,7 @@ func TestTweetCommandNoMediaAndInvalidLinkAndNotAllowed(t *testing.T) {
 		},
 	})
 	if twHits.Load() != 0 {
-		t.Fatalf("tweet API hit for non-allowed chat: %d", twHits.Load())
+		t.Fatalf("RSSHub hit for non-allowed chat: %d", twHits.Load())
 	}
 	if len(f.callsOf("sendMessage")) != 0 {
 		t.Fatal("must not reply in non-allowed chat")
@@ -457,17 +474,36 @@ func TestTweetCommandNoMediaAndInvalidLinkAndNotAllowed(t *testing.T) {
 		t.Fatalf("unexpected no-media reply: %q", text)
 	}
 	if twHits.Load() != 1 {
-		t.Fatalf("tweet API hits = %d, want 1", twHits.Load())
+		t.Fatalf("RSSHub hits = %d, want 1", twHits.Load())
 	}
+
+	// Link without author username cannot be resolved through RSSHub.
+	bot.handleUpdate(&Update{
+		UpdateID: 4,
+		Message: &Message{
+			MessageID: 13, From: &alice,
+			Chat: Chat{ID: -100123, Type: "supergroup", Title: "测试群"},
+			Text: "/x https://x.com/i/web/status/42",
+		},
+	})
+	waitUntil(t, 2*time.Second, func() bool { return len(f.callsOf("sendMessage")) == 3 }, "missing username reply")
+	msg = f.callsOf("sendMessage")[2]
+	if text, _ := msg.JSON["text"].(string); !strings.Contains(text, "缺少作者用户名") {
+		t.Fatalf("unexpected missing username reply: %q", text)
+	}
+	if twHits.Load() != 1 {
+		t.Fatalf("RSSHub hits = %d, want still 1", twHits.Load())
+	}
+
 	dels := f.callsOf("deleteMessage")
-	if len(dels) != 2 {
-		t.Fatalf("deleteMessage calls = %d, want 2 (invalid link + no media)", len(dels))
+	if len(dels) != 3 {
+		t.Fatalf("deleteMessage calls = %d, want 3 (all handled commands)", len(dels))
 	}
 	deleted := map[int64]bool{}
 	for _, d := range dels {
 		deleted[int64(d.JSON["message_id"].(float64))] = true
 	}
-	if !deleted[11] || !deleted[12] || deleted[10] {
+	if !deleted[11] || !deleted[12] || !deleted[13] || deleted[10] {
 		t.Fatalf("unexpected deleted messages: %v", deleted)
 	}
 }
@@ -480,9 +516,10 @@ func TestPrivateChatCommandAndAuthorization(t *testing.T) {
 	twSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		switch r.URL.Path {
-		case "/status/900":
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"code":200,"message":"OK","tweet":{"id":"900","url":"https://x.com/a/status/900","text":"p","author":{"screen_name":"a","name":"A"},"media":{"all":[{"type":"photo","url":"%s/media/p.jpg"}]}}}`, twURL)
+		case "/twitter/tweet/a/status/900":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			desc := fmt.Sprintf(`p<br><img src="%s/media/p.jpg">`, twURL)
+			_, _ = io.WriteString(w, rssXML("p", "https://x.com/a/status/900", desc))
 		case "/media/p.jpg":
 			w.Header().Set("Content-Type", "image/jpeg")
 			_, _ = w.Write([]byte("private-photo"))
@@ -498,7 +535,7 @@ func TestPrivateChatCommandAndAuthorization(t *testing.T) {
 	allowedUser := User{ID: 1001, FirstName: "Alice", Username: "alice"}
 	otherUser := User{ID: 2002, FirstName: "Mallory", Username: "mallory"}
 
-	// Unauthorized private user: ignored, no reply and no tweet API call.
+	// Unauthorized private user: ignored, no reply and no RSSHub call.
 	bot.handleUpdate(&Update{
 		UpdateID: 1,
 		Message: &Message{
@@ -508,7 +545,7 @@ func TestPrivateChatCommandAndAuthorization(t *testing.T) {
 		},
 	})
 	if hits.Load() != 0 {
-		t.Fatalf("tweet API hit for unauthorized private user: %d", hits.Load())
+		t.Fatalf("RSSHub hit for unauthorized private user: %d", hits.Load())
 	}
 	if len(f.callsOf("sendMessage")) != 0 || len(f.callsOf("sendPhoto")) != 0 {
 		t.Fatal("must not respond to unauthorized private user")
@@ -574,9 +611,10 @@ func TestTweetCommandReplyToLinkMessage(t *testing.T) {
 	var twURL string
 	twSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/status/321":
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"code":200,"message":"OK","tweet":{"id":"321","url":"https://x.com/a/status/321","text":"p","author":{"screen_name":"a","name":"A"},"media":{"all":[{"type":"photo","url":"%s/media/only.jpg"}]}}}`, twURL)
+		case "/twitter/tweet/a/status/321":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			desc := fmt.Sprintf(`p<br><img src="%s/media/only.jpg">`, twURL)
+			_, _ = io.WriteString(w, rssXML("p", "https://x.com/a/status/321", desc))
 		case "/media/only.jpg":
 			w.Header().Set("Content-Type", "image/jpeg")
 			_, _ = w.Write([]byte("single-photo"))

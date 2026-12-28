@@ -179,16 +179,22 @@ func (b *Bot) processTweetCommand(msg *Message, source string) {
 	chatID := msg.Chat.ID
 	log := b.log.With("chat_id", chatID, "chat_title", msg.Chat.Title, "command_msg_id", msg.MessageID)
 
-	tweetID, link, err := b.twitter.ExtractTweetID(ctx, source)
+	tweetRef, err := b.twitter.ExtractTweet(ctx, source)
 	if err != nil {
 		log.Info("tweet command: no valid link in message")
 		b.replyCommandText(msg, "❌ 未找到有效的 X/Twitter 推文链接。\n用法：<code>/x 推文链接</code>")
 		return
 	}
-	log.Info("tweet command: link parsed", "tweet_id", tweetID, "link", link)
+	if tweetRef.Username == "" {
+		log.Info("tweet command: link missing username", "tweet_id", tweetRef.ID)
+		b.replyCommandText(msg, "❌ 推文链接缺少作者用户名，请使用完整链接（如 <code>https://x.com/用户名/status/推文ID</code>）。")
+		return
+	}
+	tweetID := tweetRef.ID
+	log.Info("tweet command: link parsed", "tweet_id", tweetID, "username", tweetRef.Username, "link", tweetRef.Link)
 	start := time.Now()
 
-	info, media, err := b.twitter.FetchTweet(ctx, tweetID)
+	info, media, err := b.twitter.FetchTweet(ctx, tweetRef.Username, tweetID)
 	if err != nil {
 		log.Error("tweet command: fetch tweet failed", "tweet_id", tweetID, "error", err.Error())
 		b.replyCommandText(msg, "❌ 解析推文失败，请确认链接有效且推文公开。")

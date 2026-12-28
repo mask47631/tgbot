@@ -2,31 +2,33 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 )
 
 const (
-	defaultTwitterAPIBase = "https://api.fxtwitter.com"
-	twitterUserAgent      = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-	maxTweetAPIResponse   = 4 << 20
+	defaultRSSHubBase    = "http://127.0.0.1:1200"
+	twitterUserAgent     = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+	maxRSSHubResponse    = 8 << 20
+	rsshubRequestTimeout = 50 * time.Second
 )
 
 var (
 	errNoTweetLink   = errors.New("no valid tweet link found")
 	ErrMediaTooLarge = errors.New("media exceeds size limit")
 	urlInTextRE      = regexp.MustCompile(`(?i)https?://[^\s]+`)
-	statusPathRE     = regexp.MustCompile(`(?i)/status(?:es)?/(\d+)`)
+	mediaTagRE       = regexp.MustCompile(`(?is)<(video|img)\b[^>]*>`)
+	srcAttrRE        = regexp.MustCompile(`(?is)\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 )
 
 type MediaCandidate struct {
@@ -47,20 +49,27 @@ type TweetInfo struct {
 	Text   string
 }
 
+type TweetRef struct {
+	ID       string
+	Username string
+	Link     string
+}
+
+// TwitterClient resolves tweet media through a local RSSHub instance.
 type TwitterClient struct {
-	apiBase          string
+	rsshubBase       string
 	httpClient       *http.Client
 	log              *slog.Logger
 	mediaHostAllowed func(string) bool
 }
 
-func NewTwitterClient(apiBase string, log *slog.Logger) *TwitterClient {
-	apiBase = strings.TrimSpace(apiBase)
-	if apiBase == "" {
-		apiBase = defaultTwitterAPIBase
+func NewTwitterClient(rsshubBase string, log *slog.Logger) *TwitterClient {
+	rsshubBase = strings.TrimSpace(rsshubBase)
+	if rsshubBase == "" {
+		rsshubBase = defaultRSSHubBase
 	}
 	return &TwitterClient{
-		apiBase:          strings.TrimRight(apiBase, "/"),
+		rsshubBase:       strings.TrimRight(rsshubBase, "/"),
 		httpClient:       &http.Client{},
 		log:              log,
 		mediaHostAllowed: defaultMediaHostAllowed,
@@ -88,25 +97,53 @@ func isTweetHost(host string) bool {
 	return false
 }
 
-func parseTweetURL(raw string) (string, bool) {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", false
+func isDigits(s string) bool {
+	if s == "" {
+		return false
 	}
-	if !isTweetHost(u.Hostname()) {
-		return "", false
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
 	}
-	m := statusPathRE.FindStringSubmatch(u.Path)
-	if len(m) < 2 {
-		return "", false
-	}
-	return m[1], true
+	return true
 }
 
-// ExtractTweetID finds the first valid X/Twitter status link in text,
-// resolving t.co short links when necessary. It returns the tweet ID and the
-// resolved link.
-func (tc *TwitterClient) ExtractTweetID(ctx context.Context, text string) (string, string, error) {
+// parseTweetURL extracts the author username (may be empty for /i/status/
+// links) and the status ID from an X/Twitter style URL.
+func parseTweetURL(raw string) (username, id string, ok bool) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", "", false
+	}
+	if !isTweetHost(u.Hostname()) {
+		return "", "", false
+	}
+	segments := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i, seg := range segments {
+		lower := strings.ToLower(seg)
+		if (lower == "status" || lower == "statuses") && i+1 < len(segments) {
+			id = segments[i+1]
+			if !isDigits(id) {
+				return "", "", false
+			}
+			if i >= 1 {
+				cand := segments[i-1]
+				switch strings.ToLower(cand) {
+				case "i", "web", "status", "statuses":
+				default:
+					username = cand
+				}
+			}
+			return username, id, true
+		}
+	}
+	return "", "", false
+}
+
+// ExtractTweet finds the first valid X/Twitter status link in text,
+// resolving t.co short links when necessary.
+func (tc *TwitterClient) ExtractTweet(ctx context.Context, text string) (*TweetRef, error) {
 	for _, raw := range urlInTextRE.FindAllString(text, -1) {
 		raw = strings.TrimRight(raw, ".,;:!?)]}>'\"。，；：！？）】》」")
 		if raw == "" {
@@ -125,11 +162,12 @@ func (tc *TwitterClient) ExtractTweetID(ctx context.Context, text string) (strin
 			}
 			link = resolved
 		}
-		if id, ok := parseTweetURL(link); ok {
-			return id, link, nil
+		username, id, ok := parseTweetURL(link)
+		if ok {
+			return &TweetRef{ID: id, Username: username, Link: link}, nil
 		}
 	}
-	return "", "", errNoTweetLink
+	return nil, errNoTweetLink
 }
 
 func (tc *TwitterClient) resolveShortLink(ctx context.Context, raw string) (string, error) {
@@ -166,138 +204,107 @@ func (tc *TwitterClient) resolveShortLink(ctx context.Context, raw string) (stri
 	return resp.Request.URL.String(), nil
 }
 
-type fxVariant struct {
-	URL         string `json:"url"`
-	Bitrate     int    `json:"bitrate"`
-	Container   string `json:"container"`
-	ContentType string `json:"content_type"`
+type rssItem struct {
+	Title       string `xml:"title"`
+	Link        string `xml:"link"`
+	Description string `xml:"description"`
 }
 
-type fxMediaItem struct {
-	Type     string      `json:"type"`
-	URL      string      `json:"url"`
-	Formats  []fxVariant `json:"formats"`
-	Variants []fxVariant `json:"variants"`
+type rssFeed struct {
+	Channel struct {
+		Title string    `xml:"title"`
+		Items []rssItem `xml:"item"`
+	} `xml:"channel"`
 }
 
-func looksLikeMP4(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	return strings.HasSuffix(strings.ToLower(u.Path), ".mp4")
-}
-
-func collectVideoCandidates(itemURL string, groups ...[]fxVariant) []MediaCandidate {
-	best := map[string]int{}
-	add := func(rawURL string, bitrate int) {
-		rawURL = strings.TrimSpace(rawURL)
-		if rawURL == "" || !looksLikeMP4(rawURL) {
-			return
-		}
-		if existing, ok := best[rawURL]; !ok || bitrate > existing {
-			best[rawURL] = bitrate
-		}
-	}
-	if looksLikeMP4(itemURL) {
-		add(itemURL, 0)
-	}
-	for _, group := range groups {
-		for _, v := range group {
-			if v.ContentType != "" && !strings.Contains(strings.ToLower(v.ContentType), "mp4") {
-				continue
-			}
-			if strings.EqualFold(v.Container, "m3u8") {
-				continue
-			}
-			if v.Container != "" && !strings.EqualFold(v.Container, "mp4") {
-				continue
-			}
-			add(v.URL, v.Bitrate)
-		}
-	}
-	candidates := make([]MediaCandidate, 0, len(best))
-	for u, bitrate := range best {
-		candidates = append(candidates, MediaCandidate{URL: u, Bitrate: bitrate})
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].Bitrate != candidates[j].Bitrate {
-			return candidates[i].Bitrate > candidates[j].Bitrate
-		}
-		return candidates[i].URL < candidates[j].URL
-	})
-	return candidates
-}
-
-func (tc *TwitterClient) FetchTweet(ctx context.Context, tweetID string) (*TweetInfo, []MediaItem, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+// FetchTweet loads the RSSHub tweet route and extracts the media of the
+// requested status from the item description.
+func (tc *TwitterClient) FetchTweet(ctx context.Context, username, tweetID string) (*TweetInfo, []MediaItem, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, rsshubRequestTimeout)
 	defer cancel()
-	endpoint := tc.apiBase + "/status/" + url.PathEscape(tweetID)
+	endpoint := tc.rsshubBase + "/twitter/tweet/" + url.PathEscape(username) + "/status/" + url.PathEscape(tweetID)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	req.Header.Set("User-Agent", twitterUserAgent)
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", "application/rss+xml, application/xml, text/xml")
 	resp, err := tc.httpClient.Do(req)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxTweetAPIResponse))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRSSHubResponse))
 	if err != nil {
 		return nil, nil, err
 	}
-	var fx struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Tweet   *struct {
-			ID     string `json:"id"`
-			URL    string `json:"url"`
-			Text   string `json:"text"`
-			Author struct {
-				ScreenName string `json:"screen_name"`
-				Name       string `json:"name"`
-			} `json:"author"`
-			Media *struct {
-				All []fxMediaItem `json:"all"`
-			} `json:"media"`
-		} `json:"tweet"`
-	}
-	if err := json.Unmarshal(data, &fx); err != nil {
-		return nil, nil, fmt.Errorf("decode tweet API response (http %d): %w", resp.StatusCode, err)
-	}
-	if resp.StatusCode != http.StatusOK || fx.Code != 200 || fx.Tweet == nil {
-		message := fx.Message
-		if message == "" {
-			message = resp.Status
+	if resp.StatusCode != http.StatusOK {
+		snippet := strings.TrimSpace(string(data))
+		if len(snippet) > 200 {
+			snippet = snippet[:200]
 		}
-		return nil, nil, fmt.Errorf("tweet API rejected %s (http %d, code %d): %s", tweetID, resp.StatusCode, fx.Code, message)
+		return nil, nil, fmt.Errorf("rsshub returned http %d: %s", resp.StatusCode, snippet)
 	}
-	t := fx.Tweet
-	info := &TweetInfo{ID: t.ID, URL: t.URL, Author: t.Author.ScreenName, Text: t.Text}
-	if info.ID == "" {
-		info.ID = tweetID
+	var feed rssFeed
+	if err := xml.Unmarshal(data, &feed); err != nil {
+		return nil, nil, fmt.Errorf("decode rsshub response: %w", err)
 	}
+	var chosen *rssItem
+	for i := range feed.Channel.Items {
+		if strings.Contains(feed.Channel.Items[i].Link, "/status/"+tweetID) {
+			chosen = &feed.Channel.Items[i]
+			break
+		}
+	}
+	if chosen == nil {
+		return nil, nil, fmt.Errorf("rsshub feed has no item for status %s (%d items)", tweetID, len(feed.Channel.Items))
+	}
+	info := &TweetInfo{ID: tweetID, URL: chosen.Link, Author: username, Text: chosen.Title}
+	return info, extractMediaFromDescription(chosen.Description), nil
+}
+
+// extractMediaFromDescription parses the HTML description produced by
+// RSSHub and returns photos/videos in the order they appear.
+func extractMediaFromDescription(desc string) []MediaItem {
 	var media []MediaItem
-	if t.Media != nil {
-		for _, m := range t.Media.All {
-			switch strings.ToLower(m.Type) {
-			case "photo":
-				if strings.TrimSpace(m.URL) != "" {
-					media = append(media, MediaItem{Kind: "photo", PhotoURL: m.URL})
-				}
-			case "video", "gif":
-				candidates := collectVideoCandidates(m.URL, m.Formats, m.Variants)
-				if len(candidates) > 0 {
-					media = append(media, MediaItem{Kind: strings.ToLower(m.Type), VideoCandidates: candidates})
-				}
-			default:
-				tc.log.Debug("ignore unsupported tweet media type", "type", m.Type)
-			}
+	seen := map[string]bool{}
+	for _, tagMatch := range mediaTagRE.FindAllStringSubmatch(desc, -1) {
+		tagName := strings.ToLower(tagMatch[1])
+		tag := tagMatch[0]
+		srcMatch := srcAttrRE.FindStringSubmatch(tag)
+		if len(srcMatch) < 3 {
+			continue
 		}
+		raw := srcMatch[1]
+		if raw == "" {
+			raw = srcMatch[2]
+		}
+		src := strings.TrimSpace(html.UnescapeString(raw))
+		if src == "" || seen[src] {
+			continue
+		}
+		u, err := url.Parse(src)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+			continue
+		}
+		if tagName == "video" {
+			seen[src] = true
+			kind := "video"
+			lowerTag := strings.ToLower(tag)
+			if strings.Contains(lowerTag, "autoplay") || strings.Contains(lowerTag, "loop") {
+				kind = "gif"
+			}
+			media = append(media, MediaItem{Kind: kind, VideoCandidates: []MediaCandidate{{URL: src}}})
+			continue
+		}
+		// Only keep tweet photo media; skip avatars, banners and emoji.
+		if !strings.HasPrefix(u.Path, "/media/") {
+			continue
+		}
+		seen[src] = true
+		media = append(media, MediaItem{Kind: "photo", PhotoURL: src})
 	}
-	return info, media, nil
+	return media
 }
 
 type MediaFile struct {

@@ -80,7 +80,7 @@ func NewBot(cfg Config, api *API, store *Store, log *slog.Logger, me *User) (*Bo
 		lastWarn:     make(map[int64]time.Time),
 		allowed:      make(map[int64]struct{}),
 		allowedUsers: make(map[int64]struct{}),
-		twitter:      NewTwitterClient(cfg.TwitterAPIBase, log),
+		twitter:      NewTwitterClient(cfg.RSSHubBase, log),
 		mediaSem:     make(chan struct{}, mediaConcurrency),
 	}
 	for _, id := range cfg.AllowedChats {
@@ -220,6 +220,7 @@ func (b *Bot) Run(ctx context.Context) error {
 		"timeout", b.cfg.Timeout.String(),
 		"max_video_mb", b.maxVideoBytes>>20,
 		"api_base", b.cfg.APIBase,
+		"rsshub_base", b.cfg.RSSHubBase,
 		"data_file", b.cfg.DataFile,
 		"log_file", b.cfg.LogFile,
 		"debug", b.cfg.Debug,

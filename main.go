@@ -19,7 +19,7 @@ type Config struct {
 	AllowedUsers      []int64
 	LeaveUnknownChats bool
 	APIBase           string
-	TwitterAPIBase    string
+	RSSHubBase        string
 	Timeout           time.Duration
 	MaxVideoMB        int
 	DataFile          string
@@ -74,7 +74,7 @@ func parseConfig() Config {
 	allowedUsersRaw := flag.String("allowed-users", envOr("ALLOWED_USERS", ""), "comma-separated Telegram user IDs allowed to use the bot in private chat (env ALLOWED_USERS)")
 	flag.BoolVar(&cfg.LeaveUnknownChats, "leave-unknown-chats", true, "automatically leave chats that are not in the allowed list")
 	flag.StringVar(&cfg.APIBase, "api-base", envOr("TELEGRAM_API_BASE", "https://api.telegram.org"), "Telegram Bot API base URL")
-	flag.StringVar(&cfg.TwitterAPIBase, "fx-api-base", envOr("FXTWITTER_API_BASE", defaultTwitterAPIBase), "tweet info API base URL (fxtwitter-compatible)")
+	flag.StringVar(&cfg.RSSHubBase, "rsshub-base", envOr("RSSHUB_BASE", defaultRSSHubBase), "RSSHub base URL used to fetch tweet media")
 	flag.DurationVar(&cfg.Timeout, "timeout", 10*time.Minute, "how long a new member has to complete verification")
 	flag.IntVar(&cfg.MaxVideoMB, "max-video-mb", envIntDefault("MAX_VIDEO_MB", defaultMaxVideoMB), "maximum video size in MB to download and send")
 	flag.StringVar(&cfg.DataFile, "data", "tgbot-state.json", "path to the persistent state file")
