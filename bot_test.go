@@ -35,8 +35,6 @@ type fakeTelegram struct {
 	unbanError     string
 	sendPhotoError string
 	updates        []Update
-	ownerID        int64
-	chatOwners     map[int64]int64
 	server         *httptest.Server
 }
 
@@ -44,7 +42,6 @@ func newFakeTelegram(t *testing.T) *fakeTelegram {
 	t.Helper()
 	f := &fakeTelegram{
 		nextMessageID: 1000,
-		ownerID:       777,
 		defaultPerms: &ChatPermissions{
 			CanSendMessages: boolPtr(true),
 			CanSendAudios:   boolPtr(true),
@@ -157,28 +154,6 @@ func (f *fakeTelegram) handle(w http.ResponseWriter, r *http.Request) {
 		writeOK(w, map[string]any{"message_id": f.newMessageID()})
 	case "sendMessage":
 		writeOK(w, map[string]any{"message_id": f.newMessageID()})
-	case "getChatMember":
-		var chatID, userID int64
-		if v, ok := call.JSON["chat_id"].(float64); ok {
-			chatID = int64(v)
-		}
-		if v, ok := call.JSON["user_id"].(float64); ok {
-			userID = int64(v)
-		}
-		f.mu.Lock()
-		creator := f.ownerID
-		if v, ok := f.chatOwners[chatID]; ok {
-			creator = v
-		}
-		f.mu.Unlock()
-		status := "member"
-		if userID == creator {
-			status = "creator"
-		}
-		writeOK(w, map[string]any{
-			"status": status,
-			"user":   map[string]any{"id": userID, "is_bot": false, "first_name": "Owner"},
-		})
 	case "getChat":
 		var chatID int64
 		if v, ok := call.JSON["chat_id"].(float64); ok {
@@ -234,12 +209,13 @@ func (f *fakeTelegram) methodOrder() []string {
 func newTestBot(t *testing.T, f *fakeTelegram, timeout time.Duration, notify bool) (*Bot, Config) {
 	t.Helper()
 	cfg := Config{
-		Token:    "123456:TESTTOKEN",
-		OwnerID:  777,
-		APIBase:  f.server.URL,
-		Timeout:  timeout,
-		DataFile: filepath.Join(t.TempDir(), "state.json"),
-		Notify:   notify,
+		Token:             "123456:TESTTOKEN",
+		AllowedChats:      []int64{-100123},
+		LeaveUnknownChats: true,
+		APIBase:           f.server.URL,
+		Timeout:           timeout,
+		DataFile:          filepath.Join(t.TempDir(), "state.json"),
+		Notify:            notify,
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	api := NewAPI(cfg.APIBase, cfg.Token, logger)
@@ -754,25 +730,25 @@ func TestUnbanFailureWarnsAdmin(t *testing.T) {
 	}
 }
 
-func TestOnlyOwnerCreatedChats(t *testing.T) {
+func TestOnlyAllowedChats(t *testing.T) {
 	f := newFakeTelegram(t)
-	f.mu.Lock()
-	f.chatOwners = map[int64]int64{-100999: 888}
-	f.mu.Unlock()
 	bot, _ := newTestBot(t, f, 10*time.Minute, true)
 	chatID := int64(-100123)
 
-	// Chat created by someone else: completely ignored.
+	// Chat not in the allowlist: completely ignored, no API calls at all.
 	bot.handleUpdate(joinUpdate(1, -100999, User{ID: 1001, FirstName: "Alice", Username: "alice"}))
 	if len(f.callsOf("restrictChatMember")) != 0 || len(f.callsOf("sendPhoto")) != 0 {
-		t.Fatalf("bot acted in a chat not owned by owner: restrict=%d photo=%d",
+		t.Fatalf("bot acted in a chat not in the allowlist: restrict=%d photo=%d",
 			len(f.callsOf("restrictChatMember")), len(f.callsOf("sendPhoto")))
 	}
+	if len(f.callsOf("getChatMember")) != 0 {
+		t.Fatal("bot must not call any API for joins in non-allowed chats")
+	}
 	if len(bot.snapshotPending(t)) != 0 {
-		t.Fatal("no pending should be created for non-owner chat")
+		t.Fatal("no pending should be created for non-allowed chat")
 	}
 
-	// Callback in a non-owner chat is rejected.
+	// Callback in a non-allowed chat is rejected.
 	bot.handleUpdate(&Update{
 		UpdateID: 2,
 		CallbackQuery: &CallbackQuery{
@@ -787,28 +763,69 @@ func TestOnlyOwnerCreatedChats(t *testing.T) {
 		t.Fatalf("answerCallbackQuery calls = %d, want 1", len(answers))
 	}
 	if !strings.Contains(answers[0].JSON["text"].(string), "未启用") {
-		t.Fatalf("unexpected answer for non-owner chat: %#v", answers[0].JSON)
+		t.Fatalf("unexpected answer for non-allowed chat: %#v", answers[0].JSON)
 	}
 
-	// Chat created by the owner works normally.
+	// Allowed chat works normally.
 	bot.handleUpdate(joinUpdate(3, chatID, User{ID: 1002, FirstName: "Bob", Username: "bob"}))
 	if len(f.callsOf("restrictChatMember")) != 1 || len(f.callsOf("sendPhoto")) != 1 {
-		t.Fatalf("owner chat join not handled: restrict=%d photo=%d",
+		t.Fatalf("allowed chat join not handled: restrict=%d photo=%d",
 			len(f.callsOf("restrictChatMember")), len(f.callsOf("sendPhoto")))
 	}
 	if len(bot.snapshotPending(t)) != 1 {
-		t.Fatal("expected one pending verification in owner chat")
-	}
-	members := f.callsOf("getChatMember")
-	if len(members) == 0 {
-		t.Fatal("getChatMember was not called")
-	}
-	if got := int64(members[0].JSON["user_id"].(float64)); got != 777 {
-		t.Fatalf("getChatMember user_id = %d, want owner 777", got)
+		t.Fatal("expected one pending verification in allowed chat")
 	}
 }
 
-func TestOwnershipLossSkipsCallbackAndKick(t *testing.T) {
+func TestAutoLeavesNonAllowedChats(t *testing.T) {
+	f := newFakeTelegram(t)
+	bot, _ := newTestBot(t, f, 10*time.Minute, true)
+
+	// Bot added to a chat that is not allowed -> leave automatically.
+	bot.handleUpdate(&Update{
+		UpdateID: 1,
+		MyChatMember: &ChatMemberUpdated{
+			Chat:          Chat{ID: -100999, Type: "supergroup", Title: "别人的群"},
+			From:          User{ID: 888, Username: "stranger"},
+			NewChatMember: ChatMember{Status: "member", User: User{ID: 999, IsBot: true, Username: "test_bot"}},
+		},
+	})
+	leaves := f.callsOf("leaveChat")
+	if len(leaves) != 1 {
+		t.Fatalf("leaveChat calls = %d, want 1", len(leaves))
+	}
+	if got := int64(leaves[0].JSON["chat_id"].(float64)); got != -100999 {
+		t.Fatalf("leaveChat chat_id = %d, want -100999", got)
+	}
+
+	// Allowed chat promotion does not trigger leave.
+	bot.handleUpdate(&Update{
+		UpdateID: 2,
+		MyChatMember: &ChatMemberUpdated{
+			Chat:          Chat{ID: -100123, Type: "supergroup", Title: "我的群"},
+			From:          User{ID: 777, Username: "owner"},
+			NewChatMember: ChatMember{Status: "administrator", User: User{ID: 999, IsBot: true, Username: "test_bot"}},
+		},
+	})
+	if len(f.callsOf("leaveChat")) != 1 {
+		t.Fatalf("leaveChat should not be called for allowed chat, calls = %d", len(f.callsOf("leaveChat")))
+	}
+
+	// Removed from chat -> no leave call.
+	bot.handleUpdate(&Update{
+		UpdateID: 3,
+		MyChatMember: &ChatMemberUpdated{
+			Chat:          Chat{ID: -100999, Type: "supergroup", Title: "别人的群"},
+			From:          User{ID: 888, Username: "stranger"},
+			NewChatMember: ChatMember{Status: "left", User: User{ID: 999, IsBot: true, Username: "test_bot"}},
+		},
+	})
+	if len(f.callsOf("leaveChat")) != 1 {
+		t.Fatalf("leaveChat should not be called when already left, calls = %d", len(f.callsOf("leaveChat")))
+	}
+}
+
+func TestRemovedFromAllowlistSkipsCallbackAndKick(t *testing.T) {
 	f := newFakeTelegram(t)
 	bot, _ := newTestBot(t, f, 10*time.Minute, false)
 	alice := User{ID: 1001, FirstName: "Alice", Username: "alice"}
@@ -828,20 +845,17 @@ func TestOwnershipLossSkipsCallbackAndKick(t *testing.T) {
 		}
 	}
 
-	// Ownership transferred to someone else; force fresh owner check.
+	// Simulate the chat being removed from the allowlist at runtime.
 	bot.mu.Lock()
-	bot.ownerCache = map[int64]ownerCacheEntry{}
+	bot.allowed = map[int64]struct{}{}
 	p.ExpiresAt = time.Now().Add(-time.Second)
 	bot.mu.Unlock()
-	f.mu.Lock()
-	f.chatOwners = map[int64]int64{chatID: 888}
-	f.mu.Unlock()
 
 	// Callback is ignored.
 	bot.handleUpdate(&Update{
 		UpdateID: 2,
 		CallbackQuery: &CallbackQuery{
-			ID:      "cb-after-loss",
+			ID:      "cb-after-removal",
 			From:    alice,
 			Message: &Message{MessageID: p.CaptchaMsgID, Chat: Chat{ID: chatID}},
 			Data:    buttons[correctIdx].CallbackData,
@@ -850,19 +864,19 @@ func TestOwnershipLossSkipsCallbackAndKick(t *testing.T) {
 	answers := f.callsOf("answerCallbackQuery")
 	last := answers[len(answers)-1]
 	if !strings.Contains(last.JSON["text"].(string), "未启用") {
-		t.Fatalf("unexpected answer after ownership loss: %#v", last.JSON)
+		t.Fatalf("unexpected answer after allowlist removal: %#v", last.JSON)
 	}
 	if len(f.callsOf("restrictChatMember")) != 1 {
 		t.Fatalf("restrictChatMember calls = %d, want only initial mute", len(f.callsOf("restrictChatMember")))
 	}
 
-	// Expiry timer skips kick/cleanup for the no-longer-owned chat.
+	// Expiry timer skips kick/cleanup for the no-longer-allowed chat.
 	bot.onTimer(p.Token)
 	if len(f.callsOf("banChatMember")) != 0 {
-		t.Fatal("must not ban in chat no longer owned by owner")
+		t.Fatal("must not ban in chat removed from allowlist")
 	}
 	if len(f.callsOf("deleteMessage")) != 0 {
-		t.Fatal("must not delete messages in chat no longer owned by owner")
+		t.Fatal("must not delete messages in chat removed from allowlist")
 	}
 	if len(bot.snapshotPending(t)) != 0 {
 		t.Fatal("pending should be dropped after expiry")

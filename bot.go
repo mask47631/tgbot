@@ -18,17 +18,9 @@ const (
 	callbackPrefix = "v:"
 	// timeoutNoticeTTL is how long the "removed from group" notice stays
 	// in the chat before being deleted automatically.
-	timeoutNoticeTTL   = 2 * time.Minute
-	adminWarnEvery     = 5 * time.Minute
-	ownerCacheTTL      = 5 * time.Minute
-	ownerCheckErrTTL   = 30 * time.Second
-	ownerNotCreatorTTL = time.Minute
+	timeoutNoticeTTL = 2 * time.Minute
+	adminWarnEvery   = 5 * time.Minute
 )
-
-type ownerCacheEntry struct {
-	owned     bool
-	expiresAt time.Time
-}
 
 type pendingKey struct {
 	ChatID int64
@@ -56,27 +48,30 @@ type Bot struct {
 	log   *slog.Logger
 	me    *User
 
-	mu         sync.Mutex
-	byToken    map[string]*Pending
-	byUser     map[pendingKey]string
-	timers     map[string]*time.Timer
-	offset     int64
-	lastWarn   map[int64]time.Time
-	ownerCache map[int64]ownerCacheEntry
+	mu       sync.Mutex
+	byToken  map[string]*Pending
+	byUser   map[pendingKey]string
+	timers   map[string]*time.Timer
+	offset   int64
+	lastWarn map[int64]time.Time
+	allowed  map[int64]struct{}
 }
 
 func NewBot(cfg Config, api *API, store *Store, log *slog.Logger, me *User) (*Bot, error) {
 	b := &Bot{
-		cfg:        cfg,
-		api:        api,
-		store:      store,
-		log:        log,
-		me:         me,
-		byToken:    make(map[string]*Pending),
-		byUser:     make(map[pendingKey]string),
-		timers:     make(map[string]*time.Timer),
-		lastWarn:   make(map[int64]time.Time),
-		ownerCache: make(map[int64]ownerCacheEntry),
+		cfg:      cfg,
+		api:      api,
+		store:    store,
+		log:      log,
+		me:       me,
+		byToken:  make(map[string]*Pending),
+		byUser:   make(map[pendingKey]string),
+		timers:   make(map[string]*time.Timer),
+		lastWarn: make(map[int64]time.Time),
+		allowed:  make(map[int64]struct{}),
+	}
+	for _, id := range cfg.AllowedChats {
+		b.allowed[id] = struct{}{}
 	}
 	st, err := store.Load()
 	if err != nil {
@@ -198,7 +193,8 @@ func (b *Bot) Run(ctx context.Context) error {
 	b.log.Info("starting bot",
 		"bot_id", b.me.ID,
 		"bot_username", b.me.Username,
-		"owner_id", b.cfg.OwnerID,
+		"allowed_chats", b.cfg.AllowedChats,
+		"leave_unknown_chats", b.cfg.LeaveUnknownChats,
 		"timeout", b.cfg.Timeout.String(),
 		"api_base", b.cfg.APIBase,
 		"data_file", b.cfg.DataFile,
@@ -301,45 +297,28 @@ func (b *Bot) handleMyChatMember(ev *ChatMemberUpdated) {
 	} else {
 		b.log.Info("bot membership updated", attrs...)
 	}
+	if b.cfg.LeaveUnknownChats && status != "left" && status != "kicked" && !b.isAllowedChat(ev.Chat.ID) {
+		b.log.Info("leaving non-allowed chat", "chat_id", ev.Chat.ID, "chat_title", ev.Chat.Title, "status", status)
+		if err := b.api.LeaveChat(context.Background(), ev.Chat.ID); err != nil {
+			b.log.Warn("leaveChat failed for non-allowed chat", "chat_id", ev.Chat.ID, "error", err.Error())
+		} else {
+			b.log.Info("left non-allowed chat", "chat_id", ev.Chat.ID, "chat_title", ev.Chat.Title)
+		}
+	}
 }
 
-// isOwnerChat reports whether the configured owner is the creator of the chat.
-// Results are cached per chat to avoid an API call on every update.
-func (b *Bot) isOwnerChat(chatID int64) bool {
-	now := time.Now()
-	b.mu.Lock()
-	if e, ok := b.ownerCache[chatID]; ok && now.Before(e.expiresAt) {
-		b.mu.Unlock()
-		return e.owned
-	}
-	b.mu.Unlock()
-
-	member, err := b.api.GetChatMember(context.Background(), chatID, b.cfg.OwnerID)
-	if err != nil {
-		b.log.Warn("owner check failed, chat skipped", "chat_id", chatID, "owner_id", b.cfg.OwnerID, "error", err.Error())
-		b.mu.Lock()
-		b.ownerCache[chatID] = ownerCacheEntry{owned: false, expiresAt: time.Now().Add(ownerCheckErrTTL)}
-		b.mu.Unlock()
-		return false
-	}
-	owned := member.Status == "creator"
-	ttl := ownerCacheTTL
-	if !owned {
-		ttl = ownerNotCreatorTTL
-	}
-	b.log.Debug("chat ownership checked", "chat_id", chatID, "owner_id", b.cfg.OwnerID, "owner_status", member.Status, "owned", owned)
-	b.mu.Lock()
-	b.ownerCache[chatID] = ownerCacheEntry{owned: owned, expiresAt: time.Now().Add(ttl)}
-	b.mu.Unlock()
-	return owned
+// isAllowedChat reports whether the chat is in the configured allowlist.
+// The allowlist is fixed at startup, so no lock is needed.
+func (b *Bot) isAllowedChat(chatID int64) bool {
+	_, ok := b.allowed[chatID]
+	return ok
 }
 
 func (b *Bot) handleNewMembers(msg *Message) {
-	if !b.isOwnerChat(msg.Chat.ID) {
-		b.log.Info("ignored new member: chat creator is not the bot owner",
+	if !b.isAllowedChat(msg.Chat.ID) {
+		b.log.Info("ignored new member: chat not in allowed list",
 			"chat_id", msg.Chat.ID,
 			"chat_title", msg.Chat.Title,
-			"owner_id", b.cfg.OwnerID,
 		)
 		return
 	}
@@ -545,9 +524,9 @@ func (b *Bot) handleCallback(cq *CallbackQuery) {
 	if cq.Message != nil {
 		chatID = cq.Message.Chat.ID
 	}
-	if chatID == 0 || !b.isOwnerChat(chatID) {
-		b.log.Info("ignored callback: chat creator is not the bot owner",
-			"chat_id", chatID, "owner_id", b.cfg.OwnerID, "user_id", cq.From.ID)
+	if chatID == 0 || !b.isAllowedChat(chatID) {
+		b.log.Info("ignored callback: chat not in allowed list",
+			"chat_id", chatID, "user_id", cq.From.ID)
 		b.answerCallback(ctx, cq.ID, "本群未启用验证功能", true)
 		return
 	}
@@ -644,9 +623,9 @@ func (b *Bot) cleanupCaptchaMessage(p *Pending, passed bool) {
 }
 
 func (b *Bot) kickExpired(p *Pending, reason string) {
-	if !b.isOwnerChat(p.ChatID) {
-		b.log.Info("skip kick: chat creator is not the bot owner",
-			"chat_id", p.ChatID, "user_id", p.UserID, "owner_id", b.cfg.OwnerID, "reason", reason)
+	if !b.isAllowedChat(p.ChatID) {
+		b.log.Info("skip kick: chat not in allowed list",
+			"chat_id", p.ChatID, "user_id", p.UserID, "reason", reason)
 		return
 	}
 	b.log.Info("verification expired, kicking user",
