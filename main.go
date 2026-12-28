@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -14,6 +15,7 @@ import (
 
 type Config struct {
 	Token    string
+	OwnerID  int64
 	APIBase  string
 	Timeout  time.Duration
 	DataFile string
@@ -29,10 +31,22 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+func envInt64Default(keys ...string) int64 {
+	for _, key := range keys {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
 func parseConfig() Config {
 	var cfg Config
 	tokenDefault := envOr("BOT_TOKEN", envOr("TELEGRAM_BOT_TOKEN", ""))
 	flag.StringVar(&cfg.Token, "token", tokenDefault, "Telegram bot token (env BOT_TOKEN / TELEGRAM_BOT_TOKEN)")
+	flag.Int64Var(&cfg.OwnerID, "owner-id", envInt64Default("BOT_OWNER_ID", "OWNER_ID"), "Telegram user ID of the bot owner; the bot only works in chats where this user is the creator (env OWNER_ID)")
 	flag.StringVar(&cfg.APIBase, "api-base", envOr("TELEGRAM_API_BASE", "https://api.telegram.org"), "Telegram Bot API base URL")
 	flag.DurationVar(&cfg.Timeout, "timeout", 10*time.Minute, "how long a new member has to complete verification")
 	flag.StringVar(&cfg.DataFile, "data", "tgbot-state.json", "path to the persistent state file")
@@ -45,6 +59,11 @@ func parseConfig() Config {
 	cfg.APIBase = strings.TrimRight(strings.TrimSpace(cfg.APIBase), "/")
 	if cfg.Token == "" {
 		fmt.Fprintln(os.Stderr, "ERROR: bot token is required: set BOT_TOKEN env var or pass -token")
+		flag.Usage()
+		os.Exit(2)
+	}
+	if cfg.OwnerID <= 0 {
+		fmt.Fprintln(os.Stderr, "ERROR: owner user id is required: set OWNER_ID env var or pass -owner-id (the bot only works in chats where this user is the creator)")
 		flag.Usage()
 		os.Exit(2)
 	}

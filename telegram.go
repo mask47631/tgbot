@@ -329,6 +329,20 @@ func (a *API) GetChat(ctx context.Context, chatID int64) (*Chat, error) {
 	return &chat, nil
 }
 
+func (a *API) GetChatMember(ctx context.Context, chatID, userID int64) (*ChatMember, error) {
+	c, cancel := opCtx(ctx)
+	defer cancel()
+	var member ChatMember
+	params := map[string]any{
+		"chat_id": chatID,
+		"user_id": userID,
+	}
+	if err := a.call(c, true, "getChatMember", params, &member); err != nil {
+		return nil, err
+	}
+	return &member, nil
+}
+
 func (a *API) RestrictChatMember(ctx context.Context, chatID, userID int64, perms ChatPermissions, untilDate int64) error {
 	c, cancel := opCtx(ctx)
 	defer cancel()
