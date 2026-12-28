@@ -605,6 +605,61 @@ func TestPrivateChatCommandAndAuthorization(t *testing.T) {
 	}
 }
 
+func TestCommandNoticeAutoDelete(t *testing.T) {
+	oldTTL := ephemeralReplyTTL
+	ephemeralReplyTTL = 60 * time.Millisecond
+	defer func() { ephemeralReplyTTL = oldTTL }()
+
+	f := newFakeTelegram(t)
+	bot, _ := newTestBot(t, f, 10*time.Minute, true)
+	alice := User{ID: 1001, FirstName: "Alice", Username: "alice"}
+
+	// Invalid link in an allowed chat: notice is sent and then auto-deleted.
+	bot.handleUpdate(&Update{
+		UpdateID: 1,
+		Message: &Message{
+			MessageID: 11, From: &alice,
+			Chat: Chat{ID: -100123, Type: "supergroup", Title: "测试群"},
+			Text: "/x hello",
+		},
+	})
+	waitUntil(t, 2*time.Second, func() bool { return len(f.callsOf("sendMessage")) == 1 }, "invalid link notice")
+	var noticeID int64
+	for _, d := range f.callsOf("deleteMessage") {
+		if id := int64(d.JSON["message_id"].(float64)); id != 11 {
+			noticeID = id
+		}
+	}
+	if noticeID == 0 {
+		noticeID = 1001
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		for _, d := range f.callsOf("deleteMessage") {
+			if int64(d.JSON["message_id"].(float64)) == noticeID {
+				return true
+			}
+		}
+		return false
+	}, "auto deletion of invalid link notice")
+
+	// Private /start help must stay visible (not auto-deleted).
+	bot.handleUpdate(&Update{
+		UpdateID: 2,
+		Message: &Message{
+			MessageID: 12, From: &alice,
+			Chat: Chat{ID: alice.ID, Type: "private"},
+			Text: "/start",
+		},
+	})
+	waitUntil(t, 2*time.Second, func() bool { return len(f.callsOf("sendMessage")) == 2 }, "help message")
+	time.Sleep(200 * time.Millisecond)
+	for _, d := range f.callsOf("deleteMessage") {
+		if int64(d.JSON["message_id"].(float64)) == 1002 {
+			t.Fatal("help message must not be auto-deleted")
+		}
+	}
+}
+
 func TestTweetCommandReplyToLinkMessage(t *testing.T) {
 	f := newFakeTelegram(t)
 	bot, _ := newTestBot(t, f, 10*time.Minute, true)

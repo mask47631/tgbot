@@ -93,7 +93,7 @@ func (b *Bot) handleCommand(msg *Message) {
 		if cmd == "start" || cmd == "help" {
 			b.log.Info("private help command", "command", cmd, "user_id", userID, "username", username)
 			b.cleanupCommandMessage(msg, cmd)
-			b.replyCommandText(msg, tweetCommandHelp)
+			b.replyCommandText(msg, tweetCommandHelp, false)
 			return
 		}
 	} else if !b.isAllowedChat(msg.Chat.ID) {
@@ -117,7 +117,7 @@ func (b *Bot) handleCommand(msg *Message) {
 	// chat stays clean; the result or media is sent as a fresh message.
 	b.cleanupCommandMessage(msg, cmd)
 	if !b.hasMediaSlot() {
-		b.replyCommandText(msg, "⏳ 当前下载任务较多，请稍后再试。")
+		b.replyCommandText(msg, "⏳ 当前下载任务较多，请稍后再试。", true)
 		return
 	}
 	source := args
@@ -147,12 +147,21 @@ func (b *Bot) cleanupCommandMessage(msg *Message, command string) {
 	b.log.Debug("command message deleted", "command", command, "chat_id", msg.Chat.ID, "message_id", msg.MessageID)
 }
 
-func (b *Bot) replyCommandText(msg *Message, text string) {
+func (b *Bot) replyCommandText(msg *Message, text string, autoDelete bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if _, err := b.api.SendMessage(ctx, msg.Chat.ID, text); err != nil {
+	noticeID, err := b.api.SendMessage(ctx, msg.Chat.ID, text)
+	if err != nil {
 		b.log.Warn("send command result message failed",
 			"chat_id", msg.Chat.ID, "command_msg_id", msg.MessageID, "error", err.Error())
+		return
+	}
+	if autoDelete && noticeID > 0 {
+		b.log.Debug("command reply scheduled for auto deletion",
+			"chat_id", msg.Chat.ID, "notice_msg_id", noticeID, "ttl", ephemeralReplyTTL.String())
+		time.AfterFunc(ephemeralReplyTTL, func() {
+			_ = b.deleteMessage(msg.Chat.ID, noticeID, "command_notice_cleanup")
+		})
 	}
 }
 
@@ -182,12 +191,12 @@ func (b *Bot) processTweetCommand(msg *Message, source string) {
 	tweetRef, err := b.twitter.ExtractTweet(ctx, source)
 	if err != nil {
 		log.Info("tweet command: no valid link in message")
-		b.replyCommandText(msg, "❌ 未找到有效的 X/Twitter 推文链接。\n用法：<code>/x 推文链接</code>")
+		b.replyCommandText(msg, "❌ 未找到有效的 X/Twitter 推文链接。\n用法：<code>/x 推文链接</code>", true)
 		return
 	}
 	if tweetRef.Username == "" {
 		log.Info("tweet command: link missing username", "tweet_id", tweetRef.ID)
-		b.replyCommandText(msg, "❌ 推文链接缺少作者用户名，请使用完整链接（如 <code>https://x.com/用户名/status/推文ID</code>）。")
+		b.replyCommandText(msg, "❌ 推文链接缺少作者用户名，请使用完整链接（如 <code>https://x.com/用户名/status/推文ID</code>）。", true)
 		return
 	}
 	tweetID := tweetRef.ID
@@ -197,12 +206,12 @@ func (b *Bot) processTweetCommand(msg *Message, source string) {
 	info, media, err := b.twitter.FetchTweet(ctx, tweetRef.Username, tweetID)
 	if err != nil {
 		log.Error("tweet command: fetch tweet failed", "tweet_id", tweetID, "error", err.Error())
-		b.replyCommandText(msg, "❌ 解析推文失败，请确认链接有效且推文公开。")
+		b.replyCommandText(msg, "❌ 解析推文失败，请确认链接有效且推文公开。", true)
 		return
 	}
 	if len(media) == 0 {
 		log.Info("tweet command: tweet has no media", "tweet_id", tweetID, "author", info.Author)
-		b.replyCommandText(msg, "该推文不包含可下载的图片或视频。")
+		b.replyCommandText(msg, "该推文不包含可下载的图片或视频。", true)
 		return
 	}
 	if len(media) > maxTweetMedia {
@@ -249,9 +258,9 @@ func (b *Bot) processTweetCommand(msg *Message, source string) {
 		log.Warn("tweet command finished with failures",
 			"tweet_id", tweetID, "failures", failures, "too_large", tooLarge, "elapsed_ms", time.Since(start).Milliseconds())
 		if tooLarge == failures {
-			b.replyCommandText(msg, "❌ 媒体文件超过 Telegram 上传大小限制，无法发送。")
+			b.replyCommandText(msg, "❌ 媒体文件超过 Telegram 上传大小限制，无法发送。", true)
 		} else {
-			b.replyCommandText(msg, fmt.Sprintf("⚠️ 有 %d 个媒体发送失败，请稍后重试。", failures))
+			b.replyCommandText(msg, fmt.Sprintf("⚠️ 有 %d 个媒体发送失败，请稍后重试。", failures), true)
 		}
 		return
 	}

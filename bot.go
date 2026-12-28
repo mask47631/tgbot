@@ -28,6 +28,10 @@ const (
 	tweetCommandTimeout = 30 * time.Minute
 )
 
+// ephemeralReplyTTL is how long command error/notice replies stay in chat
+// before being deleted automatically. Variable so tests can shorten it.
+var ephemeralReplyTTL = 2 * time.Minute
+
 type pendingKey struct {
 	ChatID int64
 	UserID int64
