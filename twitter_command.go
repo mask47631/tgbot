@@ -19,9 +19,6 @@ const tweetCommandHelp = "👋 发送推文链接即可下载媒体：\n<code>/x
 func defaultBotCommands() []BotCommand {
 	return []BotCommand{
 		{Command: "x", Description: "下载推文图片/视频：/x 推文链接"},
-		{Command: "tw", Description: "同 /x：下载推文媒体"},
-		{Command: "twitter", Description: "同 /x：下载推文媒体"},
-		{Command: "tweet", Description: "同 /x：下载推文媒体"},
 		{Command: "help", Description: "查看使用说明（私聊）"},
 		{Command: "start", Description: "查看使用说明（私聊）"},
 	}

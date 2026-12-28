@@ -53,6 +53,22 @@ func TestSetMyCommands(t *testing.T) {
 	if desc, _ := first["description"].(string); !strings.Contains(desc, "推文") {
 		t.Fatalf("unexpected description: %q", desc)
 	}
+	names := map[string]bool{}
+	for _, item := range list {
+		if m, ok := item.(map[string]any); ok {
+			if name, ok := m["command"].(string); ok {
+				names[name] = true
+			}
+		}
+	}
+	for _, hidden := range []string{"tw", "twitter", "tweet"} {
+		if names[hidden] {
+			t.Fatalf("alias %q should not be listed in the command menu: %v", hidden, names)
+		}
+	}
+	if !names["x"] || !names["help"] || !names["start"] {
+		t.Fatalf("command menu missing expected commands: %v", names)
+	}
 }
 
 func TestParseCommand(t *testing.T) {
