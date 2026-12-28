@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +28,10 @@ const (
 	photoMaxBytes       = 10 << 20
 	defaultMaxVideoMB   = 45
 	tweetCommandTimeout = 30 * time.Minute
+
+	tempMediaPrefix     = "tgbot-media-"
+	tempMediaMaxAge     = time.Hour
+	tempCleanupInterval = 30 * time.Minute
 )
 
 // ephemeralReplyTTL is how long command error/notice replies stay in chat
@@ -230,6 +236,8 @@ func (b *Bot) Run(ctx context.Context) error {
 		"debug", b.cfg.Debug,
 		"notify", b.cfg.Notify,
 	)
+	b.cleanupStaleTempFiles(time.Now().Add(-tempMediaMaxAge))
+	go b.tempCleanupLoop(ctx)
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
@@ -280,6 +288,51 @@ func (b *Bot) Run(ctx context.Context) error {
 			b.persistLocked()
 			b.mu.Unlock()
 		}
+	}
+}
+
+func (b *Bot) tempCleanupLoop(ctx context.Context) {
+	ticker := time.NewTicker(tempCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			b.cleanupStaleTempFiles(time.Now().Add(-tempMediaMaxAge))
+		}
+	}
+}
+
+// cleanupStaleTempFiles removes leftover tgbot media temp files older than the
+// cutoff to keep disk usage low.
+func (b *Bot) cleanupStaleTempFiles(cutoff time.Time) {
+	dir := os.TempDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		b.log.Warn("scan temp dir failed", "dir", dir, "error", err.Error())
+		return
+	}
+	removed := 0
+	var freed int64
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), tempMediaPrefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if err := os.Remove(path); err != nil {
+			b.log.Warn("remove stale temp media failed", "path", path, "error", err.Error())
+			continue
+		}
+		removed++
+		freed += info.Size()
+	}
+	if removed > 0 {
+		b.log.Info("cleaned stale temp media files", "dir", dir, "removed", removed, "freed_bytes", freed)
 	}
 }
 

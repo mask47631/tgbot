@@ -921,6 +921,42 @@ func TestRemovedFromAllowlistSkipsCallbackAndKick(t *testing.T) {
 	}
 }
 
+func TestCleanupStaleTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	f := newFakeTelegram(t)
+	bot, _ := newTestBot(t, f, 10*time.Minute, true)
+
+	writeFile := func(name string, mod time.Time) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if !mod.IsZero() {
+			if err := os.Chtimes(path, mod, mod); err != nil {
+				t.Fatalf("chtimes %s: %v", name, err)
+			}
+		}
+		return path
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	oldMedia := writeFile("tgbot-media-old", oldTime)
+	freshMedia := writeFile("tgbot-media-fresh", time.Time{})
+	otherFile := writeFile("other-file", oldTime)
+
+	bot.cleanupStaleTempFiles(time.Now().Add(-time.Hour))
+
+	if _, err := os.Stat(oldMedia); !os.IsNotExist(err) {
+		t.Fatalf("stale temp media should be removed, stat err = %v", err)
+	}
+	if _, err := os.Stat(freshMedia); err != nil {
+		t.Fatalf("fresh temp media should be kept: %v", err)
+	}
+	if _, err := os.Stat(otherFile); err != nil {
+		t.Fatalf("unrelated file should be kept: %v", err)
+	}
+}
+
 func TestBotRunPollingAndGracefulStop(t *testing.T) {
 	f := newFakeTelegram(t)
 	f.mu.Lock()
