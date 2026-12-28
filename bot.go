@@ -21,11 +21,11 @@ const (
 	timeoutNoticeTTL = 2 * time.Minute
 	adminWarnEvery   = 5 * time.Minute
 
-	mediaConcurrency    = 3
+	mediaConcurrency    = 2
 	maxTweetMedia       = 10
 	photoMaxBytes       = 10 << 20
-	videoMaxBytes       = 45 << 20
-	tweetCommandTimeout = 4 * time.Minute
+	defaultMaxVideoMB   = 45
+	tweetCommandTimeout = 30 * time.Minute
 )
 
 type pendingKey struct {
@@ -54,16 +54,17 @@ type Bot struct {
 	log   *slog.Logger
 	me    *User
 
-	mu           sync.Mutex
-	byToken      map[string]*Pending
-	byUser       map[pendingKey]string
-	timers       map[string]*time.Timer
-	offset       int64
-	lastWarn     map[int64]time.Time
-	allowed      map[int64]struct{}
-	allowedUsers map[int64]struct{}
-	twitter      *TwitterClient
-	mediaSem     chan struct{}
+	mu            sync.Mutex
+	byToken       map[string]*Pending
+	byUser        map[pendingKey]string
+	timers        map[string]*time.Timer
+	offset        int64
+	lastWarn      map[int64]time.Time
+	allowed       map[int64]struct{}
+	allowedUsers  map[int64]struct{}
+	twitter       *TwitterClient
+	mediaSem      chan struct{}
+	maxVideoBytes int64
 }
 
 func NewBot(cfg Config, api *API, store *Store, log *slog.Logger, me *User) (*Bot, error) {
@@ -88,6 +89,11 @@ func NewBot(cfg Config, api *API, store *Store, log *slog.Logger, me *User) (*Bo
 	for _, id := range cfg.AllowedUsers {
 		b.allowedUsers[id] = struct{}{}
 	}
+	maxVideoMB := cfg.MaxVideoMB
+	if maxVideoMB <= 0 {
+		maxVideoMB = defaultMaxVideoMB
+	}
+	b.maxVideoBytes = int64(maxVideoMB) << 20
 	st, err := store.Load()
 	if err != nil {
 		return nil, err
@@ -212,6 +218,7 @@ func (b *Bot) Run(ctx context.Context) error {
 		"allowed_users", b.cfg.AllowedUsers,
 		"leave_unknown_chats", b.cfg.LeaveUnknownChats,
 		"timeout", b.cfg.Timeout.String(),
+		"max_video_mb", b.maxVideoBytes>>20,
 		"api_base", b.cfg.APIBase,
 		"data_file", b.cfg.DataFile,
 		"log_file", b.cfg.LogFile,

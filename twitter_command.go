@@ -277,7 +277,7 @@ func (b *Bot) sendTweetVideo(ctx context.Context, log *slog.Logger, msg *Message
 	var lastErr error
 	tooLargeHit := false
 	for _, cand := range item.VideoCandidates {
-		data, contentType, err := b.twitter.DownloadMedia(ctx, cand.URL, videoMaxBytes)
+		file, err := b.twitter.DownloadMediaToFile(ctx, cand.URL, b.maxVideoBytes)
 		if err != nil {
 			if errors.Is(err, ErrMediaTooLarge) {
 				tooLargeHit = true
@@ -291,7 +291,7 @@ func (b *Bot) sendTweetVideo(ctx context.Context, log *slog.Logger, msg *Message
 				"tweet_id", tweetID, "bitrate", cand.Bitrate, "error", err.Error())
 			continue
 		}
-		ct := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+		ct := strings.ToLower(strings.TrimSpace(strings.Split(file.ContentType, ";")[0]))
 		if !strings.HasPrefix(ct, "video/") {
 			ct = "video/mp4"
 		}
@@ -299,15 +299,17 @@ func (b *Bot) sendTweetVideo(ctx context.Context, log *slog.Logger, msg *Message
 		var sentID int
 		var sendErr error
 		if item.Kind == "gif" {
-			sentID, sendErr = b.api.SendAnimation(ctx, msg.Chat.ID, data, filename, ct, 0)
+			sentID, sendErr = b.api.SendAnimation(ctx, msg.Chat.ID, file.Path, file.Size, filename, ct, 0)
 			if sendErr != nil {
 				log.Warn("tweet command: sendAnimation failed, falling back to sendVideo",
 					"tweet_id", tweetID, "error", sendErr.Error())
-				sentID, sendErr = b.api.SendVideo(ctx, msg.Chat.ID, data, filename, ct, 0)
+				sentID, sendErr = b.api.SendVideo(ctx, msg.Chat.ID, file.Path, file.Size, filename, ct, 0)
 			}
 		} else {
-			sentID, sendErr = b.api.SendVideo(ctx, msg.Chat.ID, data, filename, ct, 0)
+			sentID, sendErr = b.api.SendVideo(ctx, msg.Chat.ID, file.Path, file.Size, filename, ct, 0)
 		}
+		size := file.Size
+		file.Remove()
 		if sendErr != nil {
 			lastErr = sendErr
 			log.Warn("tweet command: sending video failed, trying next variant",
@@ -315,7 +317,7 @@ func (b *Bot) sendTweetVideo(ctx context.Context, log *slog.Logger, msg *Message
 			continue
 		}
 		log.Info("tweet command: video sent",
-			"tweet_id", tweetID, "kind", item.Kind, "message_id", sentID, "size_bytes", len(data), "bitrate", cand.Bitrate)
+			"tweet_id", tweetID, "kind", item.Kind, "message_id", sentID, "size_bytes", size, "bitrate", cand.Bitrate)
 		return nil
 	}
 	if lastErr == nil {

@@ -21,6 +21,7 @@ type Config struct {
 	APIBase           string
 	TwitterAPIBase    string
 	Timeout           time.Duration
+	MaxVideoMB        int
 	DataFile          string
 	LogFile           string
 	Debug             bool
@@ -30,6 +31,15 @@ type Config struct {
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envIntDefault(key string, fallback int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
 	}
 	return fallback
 }
@@ -66,6 +76,7 @@ func parseConfig() Config {
 	flag.StringVar(&cfg.APIBase, "api-base", envOr("TELEGRAM_API_BASE", "https://api.telegram.org"), "Telegram Bot API base URL")
 	flag.StringVar(&cfg.TwitterAPIBase, "fx-api-base", envOr("FXTWITTER_API_BASE", defaultTwitterAPIBase), "tweet info API base URL (fxtwitter-compatible)")
 	flag.DurationVar(&cfg.Timeout, "timeout", 10*time.Minute, "how long a new member has to complete verification")
+	flag.IntVar(&cfg.MaxVideoMB, "max-video-mb", envIntDefault("MAX_VIDEO_MB", defaultMaxVideoMB), "maximum video size in MB to download and send")
 	flag.StringVar(&cfg.DataFile, "data", "tgbot-state.json", "path to the persistent state file")
 	flag.StringVar(&cfg.LogFile, "log-file", envOr("LOG_FILE", ""), "log file path (logs always go to stdout too; empty = stdout only)")
 	flag.BoolVar(&cfg.Debug, "debug", false, "enable debug logging (includes captcha answers and API traces)")
@@ -98,6 +109,10 @@ func parseConfig() Config {
 	cfg.AllowedUsers = allowedUsers
 	if cfg.Timeout <= 0 {
 		fmt.Fprintln(os.Stderr, "ERROR: -timeout must be positive")
+		os.Exit(2)
+	}
+	if cfg.MaxVideoMB <= 0 {
+		fmt.Fprintln(os.Stderr, "ERROR: -max-video-mb must be positive")
 		os.Exit(2)
 	}
 	return cfg

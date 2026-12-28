@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -299,19 +300,40 @@ func (tc *TwitterClient) FetchTweet(ctx context.Context, tweetID string) (*Tweet
 	return info, media, nil
 }
 
-// DownloadMedia downloads a media file from an allowed Twitter CDN host.
-func (tc *TwitterClient) DownloadMedia(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
+type MediaFile struct {
+	Path        string
+	Size        int64
+	ContentType string
+}
+
+func (f *MediaFile) Remove() {
+	if f != nil && f.Path != "" {
+		_ = os.Remove(f.Path)
+		f.Path = ""
+	}
+}
+
+func (tc *TwitterClient) validateMediaURL(rawURL string) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, "", fmt.Errorf("invalid media url: %w", err)
+		return nil, fmt.Errorf("invalid media url: %w", err)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.ToLower(u.Hostname())
 	if scheme != "https" && !(scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "::1")) {
-		return nil, "", fmt.Errorf("unsupported media url scheme %q", u.Scheme)
+		return nil, fmt.Errorf("unsupported media url scheme %q", u.Scheme)
 	}
 	if tc.mediaHostAllowed == nil || !tc.mediaHostAllowed(host) {
-		return nil, "", fmt.Errorf("media host not allowed: %s", host)
+		return nil, fmt.Errorf("media host not allowed: %s", host)
+	}
+	return u, nil
+}
+
+// DownloadMedia downloads a media file from an allowed Twitter CDN host.
+func (tc *TwitterClient) DownloadMedia(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
+	u, err := tc.validateMediaURL(rawURL)
+	if err != nil {
+		return nil, "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -341,4 +363,58 @@ func (tc *TwitterClient) DownloadMedia(ctx context.Context, rawURL string, maxBy
 		return nil, "", errors.New("downloaded media is empty")
 	}
 	return data, resp.Header.Get("Content-Type"), nil
+}
+
+// DownloadMediaToFile streams a media file into a temporary file so large
+// videos can be uploaded without holding them in memory.
+func (tc *TwitterClient) DownloadMediaToFile(ctx context.Context, rawURL string, maxBytes int64) (*MediaFile, error) {
+	u, err := tc.validateMediaURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", twitterUserAgent)
+	req.Header.Set("Accept", "*/*")
+	resp, err := tc.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download media failed: http %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("%w: content-length %d exceeds limit %d", ErrMediaTooLarge, resp.ContentLength, maxBytes)
+	}
+	f, err := os.CreateTemp("", "tgbot-media-*")
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() {
+		name := f.Name()
+		_ = f.Close()
+		_ = os.Remove(name)
+	}
+	written, err := io.Copy(f, io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	if written > maxBytes {
+		cleanup()
+		return nil, fmt.Errorf("%w: exceeds limit %d", ErrMediaTooLarge, maxBytes)
+	}
+	if written == 0 {
+		cleanup()
+		return nil, errors.New("downloaded media is empty")
+	}
+	name := f.Name()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return nil, err
+	}
+	return &MediaFile{Path: name, Size: written, ContentType: resp.Header.Get("Content-Type")}, nil
 }

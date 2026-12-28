@@ -1,0 +1,25 @@
+[Unit]
+Description=Local Telegram Bot API server (tdlib/telegram-bot-api)
+Documentation=https://github.com/tdlib/telegram-bot-api
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tgapi
+Group=tgapi
+EnvironmentFile=/etc/telegram-bot-api/telegram-bot-api.env
+ExecStart=/opt/telegram-bot-api/telegram-bot-api --local --http-ip-address=127.0.0.1 --http-port=8081 --dir=/var/lib/telegram-bot-api --log=/var/log/telegram-bot-api/telegram-bot-api.log --log-max-file-size=20000000 --verbosity=2
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/telegram-bot-api /var/log/telegram-bot-api
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

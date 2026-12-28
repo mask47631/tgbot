@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -215,6 +216,26 @@ func TestDownloadMediaValidationAndSizeLimit(t *testing.T) {
 	}
 	if _, _, err := tc.DownloadMedia(context.Background(), srv.URL+"/big.bin", 50); !errors.Is(err, ErrMediaTooLarge) {
 		t.Fatalf("DownloadMedia big error = %v, want ErrMediaTooLarge", err)
+	}
+
+	// Streaming download to a temp file for large media uploads.
+	mf, err := tc.DownloadMediaToFile(context.Background(), srv.URL+"/small.jpg", 100)
+	if err != nil {
+		t.Fatalf("DownloadMediaToFile: %v", err)
+	}
+	if mf.Size != int64(len("small-image")) {
+		t.Fatalf("file size = %d, want %d", mf.Size, len("small-image"))
+	}
+	body, err := os.ReadFile(mf.Path)
+	if err != nil || string(body) != "small-image" {
+		t.Fatalf("temp file content = %q, err = %v", body, err)
+	}
+	mf.Remove()
+	if _, err := os.Stat(mf.Path); !os.IsNotExist(err) {
+		t.Fatalf("temp file should be removed, stat err = %v", err)
+	}
+	if _, err := tc.DownloadMediaToFile(context.Background(), srv.URL+"/big.bin", 50); !errors.Is(err, ErrMediaTooLarge) {
+		t.Fatalf("DownloadMediaToFile big error = %v, want ErrMediaTooLarge", err)
 	}
 
 	// Host not in the allowlist must be rejected before any request.

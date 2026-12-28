@@ -11,10 +11,14 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const uploadTimeout = 30 * time.Minute
 
 type API struct {
 	baseURL string
@@ -498,7 +502,7 @@ func (a *API) callMultipart(ctx context.Context, method string, fields map[strin
 	body := buf.Bytes()
 	var lastErr error
 	for attempt := 1; attempt <= 4; attempt++ {
-		c, cancel := opCtxTimeout(ctx, 2*time.Minute)
+		c, cancel := opCtxTimeout(ctx, uploadTimeout)
 		start := time.Now()
 		result, err := a.uploadOnce(c, method, contentType, body)
 		cancel()
@@ -634,7 +638,106 @@ func (a *API) SendPhotos(ctx context.Context, chatID int64, photos []PhotoData, 
 	return msgIDs, nil
 }
 
-func (a *API) SendVideo(ctx context.Context, chatID int64, data []byte, filename, contentType string, replyTo int) (int, error) {
+type uploadFileOnDisk struct {
+	Field       string
+	Filename    string
+	ContentType string
+	Path        string
+	Size        int64
+}
+
+func buildMultipartFileEnvelope(fields map[string]string, file uploadFileOnDisk) ([]byte, []byte, string, error) {
+	nonce, err := randomToken(12)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	boundary := "----tgbot" + nonce
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var buf bytes.Buffer
+	for _, k := range keys {
+		buf.WriteString("--" + boundary + "\r\n")
+		buf.WriteString(fmt.Sprintf("Content-Disposition: form-data; name=%q\r\n\r\n", k))
+		buf.WriteString(fields[k])
+		buf.WriteString("\r\n")
+	}
+	buf.WriteString("--" + boundary + "\r\n")
+	buf.WriteString(fmt.Sprintf("Content-Disposition: form-data; name=%q; filename=%q\r\n", file.Field, file.Filename))
+	buf.WriteString("Content-Type: " + file.ContentType + "\r\n\r\n")
+	prefix := append([]byte(nil), buf.Bytes()...)
+	suffix := []byte("\r\n--" + boundary + "--\r\n")
+	return prefix, suffix, "multipart/form-data; boundary=" + boundary, nil
+}
+
+func (a *API) uploadReaderOnce(ctx context.Context, method, contentType string, contentLength int64, body io.Reader) (json.RawMessage, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint(method), body)
+	if err != nil {
+		return nil, a.sanitizeError(err)
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.ContentLength = contentLength
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, a.sanitizeError(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, a.sanitizeError(err)
+	}
+	return a.parseResponse(method, resp.StatusCode, data)
+}
+
+// callMultipartFile streams a single file upload from disk without loading
+// the file into memory, so large media can be sent with low RAM usage.
+func (a *API) callMultipartFile(ctx context.Context, method string, fields map[string]string, file uploadFileOnDisk, out any) error {
+	prefix, suffix, contentType, err := buildMultipartFileEnvelope(fields, file)
+	if err != nil {
+		return err
+	}
+	contentLength := int64(len(prefix)) + file.Size + int64(len(suffix))
+	var lastErr error
+	for attempt := 1; attempt <= 4; attempt++ {
+		f, err := os.Open(file.Path)
+		if err != nil {
+			return fmt.Errorf("open upload file: %w", err)
+		}
+		body := io.MultiReader(bytes.NewReader(prefix), io.NewSectionReader(f, 0, file.Size), bytes.NewReader(suffix))
+		c, cancel := opCtxTimeout(ctx, uploadTimeout)
+		start := time.Now()
+		result, err := a.uploadReaderOnce(c, method, contentType, contentLength, body)
+		cancel()
+		_ = f.Close()
+		latency := time.Since(start)
+		if err == nil {
+			a.log.Debug("telegram api ok", "method", method, "attempt", attempt, "latency_ms", latency.Milliseconds(), "upload_bytes", contentLength)
+			if out != nil && len(result) > 0 && string(result) != "null" {
+				if jerr := json.Unmarshal(result, out); jerr != nil {
+					return fmt.Errorf("decode %s result: %w", method, jerr)
+				}
+			}
+			return nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+		var ae *APIError
+		if errors.As(err, &ae) && ae.Code == 429 && attempt < 4 {
+			a.log.Warn("telegram rate limited, backing off", "method", method, "attempt", attempt, "retry_after_s", ae.RetryAfter)
+			sleepCtx(ctx, time.Duration(ae.RetryAfter+1)*time.Second)
+			continue
+		}
+		a.log.Debug("telegram api error", "method", method, "attempt", attempt, "latency_ms", latency.Milliseconds(), "error", err.Error())
+		break
+	}
+	return lastErr
+}
+
+func (a *API) SendVideo(ctx context.Context, chatID int64, filePath string, fileSize int64, filename, contentType string, replyTo int) (int, error) {
 	fields := map[string]string{
 		"chat_id":            strconv.FormatInt(chatID, 10),
 		"supports_streaming": "true",
@@ -643,8 +746,12 @@ func (a *API) SendVideo(ctx context.Context, chatID int64, data []byte, filename
 		fields["reply_parameters"] = replyParameters(replyTo)
 	}
 	var msg Message
-	err := a.callMultipart(ctx, "sendVideo", fields, []uploadFile{
-		{Field: "video", Filename: filename, ContentType: contentType, Data: data},
+	err := a.callMultipartFile(ctx, "sendVideo", fields, uploadFileOnDisk{
+		Field:       "video",
+		Filename:    filename,
+		ContentType: contentType,
+		Path:        filePath,
+		Size:        fileSize,
 	}, &msg)
 	if err != nil {
 		return 0, err
@@ -652,14 +759,18 @@ func (a *API) SendVideo(ctx context.Context, chatID int64, data []byte, filename
 	return msg.MessageID, nil
 }
 
-func (a *API) SendAnimation(ctx context.Context, chatID int64, data []byte, filename, contentType string, replyTo int) (int, error) {
+func (a *API) SendAnimation(ctx context.Context, chatID int64, filePath string, fileSize int64, filename, contentType string, replyTo int) (int, error) {
 	fields := map[string]string{"chat_id": strconv.FormatInt(chatID, 10)}
 	if replyTo > 0 {
 		fields["reply_parameters"] = replyParameters(replyTo)
 	}
 	var msg Message
-	err := a.callMultipart(ctx, "sendAnimation", fields, []uploadFile{
-		{Field: "animation", Filename: filename, ContentType: contentType, Data: data},
+	err := a.callMultipartFile(ctx, "sendAnimation", fields, uploadFileOnDisk{
+		Field:       "animation",
+		Filename:    filename,
+		ContentType: contentType,
+		Path:        filePath,
+		Size:        fileSize,
 	}, &msg)
 	if err != nil {
 		return 0, err
